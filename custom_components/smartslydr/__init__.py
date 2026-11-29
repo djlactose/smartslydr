@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from datetime import timedelta
 
 import aiohttp
@@ -102,6 +103,23 @@ def _clear_transient_issues(hass: HomeAssistant) -> None:
 FAST_POLL_INTERVAL_S = 10
 FAST_POLL_DURATION_S = 30
 
+# onebutton / voicecontrol support probing. The v0.5 spec shows both in
+# /devices, but a real account with a door button got no OneButton
+# switch, so the live /devices evidently doesn't always carry them. The
+# spec also documents both as /operation/get commands, so for a device
+# whose /devices entry lacks one we ask /operation/get directly. A
+# device that answers is treated as supporting the flag and fetched
+# every poll from then on (the same request budget as before v0.5,
+# when petpass always came from /operation/get). A device that doesn't
+# answer is re-probed every PROBE_INTERVAL_S, so a firmware update that
+# adds support is picked up without a reload but an unsupported device
+# costs one extra command entry every few hours, not every poll.
+PROBED_FLAGS = ("onebutton", "voicecontrol")
+PROBE_INTERVAL_S = 6 * 60 * 60
+# After a failed probe request (throttle, network), retry sooner than
+# PROBE_INTERVAL_S but not on every poll.
+PROBE_RETRY_S = 10 * 60
+
 
 class SmartSlydrCoordinator(DataUpdateCoordinator):
     """Coordinator that supports a temporary fast-poll window."""
@@ -118,6 +136,11 @@ class SmartSlydrCoordinator(DataUpdateCoordinator):
         # only so the warning that used to fire on every poll can be
         # throttled the same way.
         self.petpass_failures = 0
+        # (device_id, flag) pairs that /devices omits but /operation/get
+        # answers - fetched every poll. See PROBED_FLAGS.
+        self.opget_flags: set[tuple[str, str]] = set()
+        # (device_id, flag) -> monotonic time of the next support probe.
+        self.next_probe: dict[tuple[str, str], float] = {}
 
     @callback
     def trigger_fast_poll(self) -> None:
@@ -299,9 +322,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         # /devices.petpass as a list of allowed-pet slots (configuration,
         # not state), so for any device whose /devices entry has no
         # parseable petpass we still ask /operation/get. onebutton and
-        # voicecontrol only fall back when /devices carries the key but in
-        # a shape we can't read; a device that omits them entirely gets no
-        # switch for them, so there is nothing to fetch.
+        # voicecontrol fall back the same way when /devices carries the key
+        # in a shape we can't read; when /devices omits them entirely they
+        # are probed via /operation/get instead (see PROBED_FLAGS).
         #
         # On a transient failure (429, network blip), retain the previous
         # poll's states - clearing them would flip every switch to OFF in
@@ -314,10 +337,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         }
         states: dict[str, dict[str, bool]] = {flag: {} for flag in TOGGLE_FLAGS}
         fallback: list[dict] = []
+        probes: list[tuple[str, str]] = []
+        now = time.monotonic()
         for dev in devices:
             did = dev["device_id"]
             for flag in TOGGLE_FLAGS:
                 if flag not in dev and flag != "petpass":
+                    key = (did, flag)
+                    if key in coordinator.opget_flags:
+                        fallback.append({"device_id": did, "command": flag})
+                        if did in prev_states[flag]:
+                            states[flag][did] = prev_states[flag][did]
+                    elif now >= coordinator.next_probe.get(key, 0.0):
+                        fallback.append({"device_id": did, "command": flag})
+                        probes.append(key)
                     continue
                 parsed = coerce_flag_bool(dev.get(flag))
                 if parsed is not None:
@@ -341,8 +374,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 # otherwise looks perfectly healthy.
                 _note_rate_limit(err)
                 rate_limited = True
+                for key in probes:
+                    coordinator.next_probe[key] = now + PROBE_RETRY_S
             except Exception as err:
                 _note_petpass_failure(err)
+                for key in probes:
+                    coordinator.next_probe[key] = now + PROBE_RETRY_S
             else:
                 coordinator.petpass_failures = 0
                 # Success: drop the carried-over values for everything we
@@ -375,6 +412,31 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                                 states[flag][did] = prev_states[flag][did]
                             continue
                         states[flag][did] = parsed
+
+                # Record which probed flags the backend actually answered,
+                # and drop any previously-supported one that has stopped
+                # answering so its switch goes unavailable rather than
+                # freezing on a stale value.
+                for cmd in fallback:
+                    did, flag = cmd["device_id"], cmd["command"]
+                    key = (did, flag)
+                    if key not in coordinator.opget_flags and key not in probes:
+                        # An ordinary fallback (petpass, or a field /devices
+                        # carries in an unreadable shape) - not a probe.
+                        continue
+                    if did in states[flag]:
+                        if key not in coordinator.opget_flags:
+                            _LOGGER.info(
+                                "%s is not in /devices for %s, but "
+                                "/operation/get answers it; reading it from there",
+                                flag,
+                                did,
+                            )
+                        coordinator.opget_flags.add(key)
+                        coordinator.next_probe.pop(key, None)
+                    else:
+                        coordinator.opget_flags.discard(key)
+                        coordinator.next_probe[key] = now + PROBE_INTERVAL_S
 
         # This poll got through without a throttle rejection, so retire
         # the strike count and the card. Done at the end of the poll

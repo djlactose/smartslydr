@@ -36,14 +36,16 @@ async def async_setup_entry(hass, entry, async_add_entities):
         # Petpass is created for every device, as it always has been: the
         # coordinator can read its state from /operation/get even when
         # /devices omits it. OneButton and VoiceControl (API v0.5) only
-        # get a switch once /devices reports the field, so accounts on a
-        # backend that doesn't support them don't grow dead toggles - and
-        # if a later firmware starts reporting them, the switch appears on
-        # the next poll.
+        # get a switch once the device is known to support them - either
+        # /devices reports the field, or the coordinator's /operation/get
+        # probe got an answer - so accounts on a backend that doesn't
+        # support them don't grow dead toggles. If support appears later,
+        # the switch is added on the next poll.
         yield f"{did}_petpass", lambda: SmartSlydrPetpassSwitch(dev, client, coordinator)
-        if "onebutton" in dev:
+        data = coordinator.data
+        if "onebutton" in dev or did in data.flag_states("onebutton"):
             yield f"{did}_onebutton", lambda: SmartSlydrOneButtonSwitch(dev, client, coordinator)
-        if "voicecontrol" in dev:
+        if "voicecontrol" in dev or did in data.flag_states("voicecontrol"):
             yield (
                 f"{did}_voicecontrol",
                 lambda: SmartSlydrVoiceControlSwitch(dev, client, coordinator),
@@ -61,9 +63,9 @@ class _SmartSlydrFlagSwitch(CoordinatorEntity, SwitchEntity):
 
     _attr_has_entity_name = True
     _flag: str = ""
-    # Whether the entity requires ``_flag`` to be present in /devices to
-    # be available. False for petpass, whose state can come from the
-    # /operation/get fallback instead.
+    # Whether the entity requires ``_flag`` to have a known state (from
+    # /devices or /operation/get) to be available. False for petpass,
+    # which has always been shown whenever its door exists.
     _requires_field: bool = True
 
     def __init__(self, device, client, coordinator):
@@ -110,7 +112,10 @@ class _SmartSlydrFlagSwitch(CoordinatorEntity, SwitchEntity):
         if not dev:
             # Device no longer on the account.
             return False
-        return not self._requires_field or self._flag in dev
+        if not self._requires_field or self._flag in dev:
+            return True
+        # Field absent from /devices but read via /operation/get.
+        return self._device_id in self.coordinator.data.flag_states(self._flag)
 
     @property
     def is_on(self) -> bool:

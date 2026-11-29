@@ -144,13 +144,102 @@ async def test_legacy_slot_list_falls_back_to_operation_get(
     get_status = AsyncMock(return_value=[{"device_id": "legacy1", "petpass": "on"}])
     async with _setup(hass, LEGACY_ROOMS, get_status):
         get_status.assert_awaited()
+        # petpass always; onebutton/voicecontrol as one-off support probes.
         assert get_status.await_args.args[0] == [
-            {"device_id": "legacy1", "command": "petpass"}
+            {"device_id": "legacy1", "command": "petpass"},
+            {"device_id": "legacy1", "command": "onebutton"},
+            {"device_id": "legacy1", "command": "voicecontrol"},
         ]
         state = _state(hass, "switch", "legacy1_petpass")
         assert state.state == "on"
         assert state.attributes["allowed_pets"] == ["Charlie"]
-        # No onebutton/voicecontrol in /devices -> no switches for them.
+        # Neither /devices nor /operation/get reports onebutton or
+        # voicecontrol -> no switches for them.
         reg = er.async_get(hass)
         assert reg.async_get_entity_id("switch", DOMAIN, "legacy1_onebutton") is None
         assert reg.async_get_entity_id("switch", DOMAIN, "legacy1_voicecontrol") is None
+
+
+# A v0.5 door whose /devices entry omits onebutton (seen on a real
+# account with a door button: operatedby present, onebutton absent).
+NO_ONEBUTTON_ROOMS = [
+    {
+        "device_list": [
+            {
+                "device_id": "K1",
+                "devicename": "Kitchen Sliding Door",
+                "petpass": "1",
+                "position": 0,
+                "operatedby": "1",
+                "status": "device is online",
+            }
+        ]
+    }
+]
+
+
+async def _poll(hass, entry) -> None:
+    await hass.data[DOMAIN][entry.entry_id]["coordinator"].async_refresh()
+    await hass.async_block_till_done()
+
+
+@pytest.mark.asyncio
+async def test_onebutton_missing_from_devices_is_probed_via_operation_get(
+    hass: HomeAssistant,
+) -> None:
+    async def _status(commands):
+        # Backend answers onebutton but not voicecontrol.
+        return [
+            {"device_id": c["device_id"], "onebutton": "1", "status": "success"}
+            for c in commands
+            if c["command"] == "onebutton"
+        ]
+
+    get_status = AsyncMock(side_effect=_status)
+    set_command = AsyncMock(return_value=[])
+    async with _setup(hass, NO_ONEBUTTON_ROOMS, get_status, set_command) as entry:
+        assert get_status.await_args.args[0] == [
+            {"device_id": "K1", "command": "onebutton"},
+            {"device_id": "K1", "command": "voicecontrol"},
+        ]
+        state = _state(hass, "switch", "K1_onebutton")
+        assert state.state == "on"
+        reg = er.async_get(hass)
+        assert reg.async_get_entity_id("switch", DOMAIN, "K1_voicecontrol") is None
+
+        # Next poll: onebutton keeps being read (it's supported);
+        # voicecontrol isn't re-probed until PROBE_INTERVAL_S passes.
+        await _poll(hass, entry)
+        assert get_status.await_args.args[0] == [
+            {"device_id": "K1", "command": "onebutton"}
+        ]
+
+        # The switch sends the onebutton key like any other.
+        await hass.services.async_call(
+            "switch", "turn_off", {"entity_id": state.entity_id}, blocking=True
+        )
+        set_command.assert_awaited_once_with(
+            [{"device_id": "K1", "commands": [{"key": "onebutton", "value": 0}]}]
+        )
+
+
+@pytest.mark.asyncio
+async def test_unsupported_flags_are_not_probed_every_poll(
+    hass: HomeAssistant,
+) -> None:
+    get_status = AsyncMock(return_value=[])
+    async with _setup(hass, NO_ONEBUTTON_ROOMS, get_status) as entry:
+        assert get_status.await_count == 1  # the initial probe
+        await _poll(hass, entry)
+        await _poll(hass, entry)
+        # v0.5 data, nothing supported via /operation/get: no further calls.
+        assert get_status.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_status_sensor_lists_reported_fields(hass: HomeAssistant) -> None:
+    async with _setup(hass, NO_ONEBUTTON_ROOMS, AsyncMock(return_value=[])):
+        state = _state(hass, "sensor", "K1_status")
+        assert state.attributes["reported_fields"] == [
+            "device_id", "devicename", "operatedby", "petpass", "position", "status",
+        ]

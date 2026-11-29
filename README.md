@@ -134,8 +134,13 @@ change is permanent.
 | OneButton (`switch.*`)       | `onebutton`     | config entity; see note below           |
 | Voice control (`switch.*`)   | `voicecontrol`  | config entity; see note below           |
 
-The Petpass switch is always created; OneButton and Voice control are created
-only when `/devices` reports those fields. All three read their on/off state
+The Petpass switch is always created. OneButton and Voice control are created
+when `/devices` reports those fields, or, if it doesn't, when the device
+answers them via `/operation/get`. The integration asks once at startup and
+again every 6 hours, so a device that doesn't support a flag costs almost
+nothing. A device that does is read from `/operation/get` on every poll.
+Voice control and OneButton appear under the device's **Configuration**
+section, not under Controls. All three read their on/off state
 from the `"0"`/`"1"` value in `/devices` (API v0.5) and are toggled via
 `/operation` with value `0` or `1`. If a device's `/devices` entry doesn't
 carry a readable value (older backends sent `petpass` as a list of allowed-pet
@@ -194,10 +199,16 @@ returns a JSON file with the current coordinator data and entry
 options; account email, password, tokens, and MAC addresses are
 redacted.
 
-Each door's device page (**⋮ → Download diagnostics**) also offers a
+Each door's device page (**Download diagnostics**) also offers a
 per-device file with just that door's raw `/devices` entry and its
 petpass / OneButton / Voice control states. If an entity you expect is
 missing, check whether its field (e.g. `onebutton`) appears there.
+
+Diagnostics downloads often don't save anything in the mobile Companion
+app. As an alternative that works on a phone, the **Status** sensor's
+`reported_fields` attribute lists the field names (no values) that
+`/devices` returns for that door: open the Status sensor, then
+**⚙ → Attributes**.
 
 > Older versions of this integration used a manually-created
 > `input_boolean.smartslydr_debug_mode` helper to gate debug logs. That

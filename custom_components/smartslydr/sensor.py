@@ -114,6 +114,14 @@ class SmartSlydrStatusSensor(_SmartSlydrSensorBase):
     def native_value(self):
         return self._device_data().get("status")
 
+    @property
+    def extra_state_attributes(self):
+        # Field names only (no values) that /devices reports for this
+        # door. Visible under Settings -> Entities -> Status -> Attributes,
+        # which works in the mobile app where diagnostics downloads don't.
+        # A missing name here (e.g. onebutton) explains a missing entity.
+        return {"reported_fields": sorted(self._device_data())}
+
 
 class SmartSlydrOperatedBySensor(_SmartSlydrSensorBase):
     """Which source last operated the device (API v0.5 ``operatedby``).
