@@ -10,7 +10,7 @@
 
 Custom integration that brings **SmartSlydr** devices (sold under the
 **LycheeThings** brand) into Home Assistant via the official
-[SmartSlydr REST API v0.4](SmartSlydr_REST_API_0_4.pdf).
+[SmartSlydr REST API v0.5](SmartSlydr_REST_API_0_5.pdf).
 
 The integration name in Home Assistant and HACS is **Lychee Things**;
 internally the domain is `smartslydr`.
@@ -25,12 +25,16 @@ internally the domain is `smartslydr`.
   - Sound level (dB).
   - WLAN MAC.
   - Device status (string, e.g. `device is online`).
-- **Petpass switch** per device — toggle the door open/closed; lists allowed pet
-  names as an attribute.
+  - Last operated by — which source last moved the door (app, PetPass / Hub /
+    OneButton slot, or RelayTag via Hub).
+- **Petpass switch** per device — toggle the door's pet-pass mode on/off.
+- **OneButton** and **Voice control** switches per device (configuration
+  entities) — enable/disable those device features.
 - All entities for one physical SmartSlydr unit are grouped under a single
   device in the Home Assistant device registry.
-- Single **DataUpdateCoordinator** drives polling: one batched `/devices` +
-  `/operation/get` cycle per scan interval, regardless of entity count.
+- Single **DataUpdateCoordinator** drives polling: one `/devices` request per
+  scan interval, regardless of entity count (plus a batched `/operation/get`
+  only for devices whose `/devices` entry doesn't carry their on/off flags).
 - Authentication, token refresh (with safety margin), and re-auth on refresh
   failure are handled automatically.
 
@@ -117,12 +121,29 @@ in the `/devices` response):
 | Sound (`sensor.*`)           | `sound`         | dB                                      |
 | WLAN MAC (`sensor.*`)        | `wlanmac`       | string                                  |
 | Status (`sensor.*`)          | `status`        | e.g. `device is online`                 |
+| Last operated by (`sensor.*`)| `operatedby`    | decoded source; raw code in `code` attr |
 | Petpass switch (`switch.*`)  | `petpass`       | see note below                          |
+| OneButton (`switch.*`)       | `onebutton`     | config entity; see note below           |
+| Voice control (`switch.*`)   | `voicecontrol`  | config entity; see note below           |
 
-The Petpass switch's on/off state is fetched from `/operation/get` (command
-`petpass`) once per coordinator refresh, and toggled via `/operation`. Its
-`allowed_pets` attribute lists the pet names from the device's petpass slot
-list.
+The Petpass switch is always created; OneButton and Voice control are created
+only when `/devices` reports those fields. All three read their on/off state
+from the `"0"`/`"1"` value in `/devices` (API v0.5) and are toggled via
+`/operation` with value `0` or `1`. If a device's `/devices` entry doesn't
+carry a readable value (older backends sent `petpass` as a list of allowed-pet
+slots), the state is fetched from `/operation/get` instead, and the Petpass
+switch exposes that slot list as an `allowed_pets` attribute.
+
+#### Last operated by
+
+The `operatedby` code is read as three digits (`"20"` → `"020"`):
+
+| Code                                   | Sensor state                         |
+|----------------------------------------|--------------------------------------|
+| `020`                                  | `Application`                        |
+| `00N`, N = 1–6                         | `PetPass / Hub / OneButton slot N`   |
+| `H0N`, H = 1–9, N = 1–6                | `RelayTag H via Hub N`               |
+| anything else                          | `Unknown (<code>)`                   |
 
 ### Stop command
 
@@ -201,8 +222,10 @@ quota**. Once polling exhausts it, `/operation/get` (the petpass state read)
 Because `/devices` is throttled separately and usually keeps working, the
 integration goes on reporting healthy while every command is being rejected.
 
-A sustained throttle is almost always a scan interval set too low. Each poll
-costs two requests, so 10 seconds is roughly 24× the request rate of the
+A sustained throttle is almost always a scan interval set too low. On
+backends that report the petpass/OneButton/Voice control flags in `/devices`
+(API v0.5) each poll costs one request; otherwise it costs two (`/devices` +
+`/operation/get`). Either way, 10 seconds is roughly 24× the request rate of the
 300-second default and reliably trips the limit.
 
 **Fix:** raise the **Scan Interval** under **Configure** (300 is the default,
@@ -241,31 +264,24 @@ LycheeThings mobile app, **reload the integration**:
 
 ## Known limitations
 
-### Door-button accessory devices are not supported
+### Door-button accessories are not separate devices
 
-The LycheeThings mobile app exposes a "door button" accessory (a separate
-button device that opens the door, behaving like a global petpass toggle).
-The integration does **not** surface this device because it is not returned
-by the public REST API v0.4 — `GET /devices` only returns the primary
-SmartSlydr units. Speculative endpoint and command probing on a real
-account confirmed the door button is served by an internal API the public
-v0.4 spec doesn't document. Support will require either a v0.5+ public
-API extension from LycheeThings, or reverse-engineering the mobile app's
-internal endpoint via packet capture. If you're affected, please file an
-upstream feature request — the integration will pick it up automatically
-once the data is in `/devices`.
+The LycheeThings mobile app exposes a "door button" (OneButton) accessory.
+REST API v0.5 adds a per-door `onebutton` flag, which the integration
+exposes as the **OneButton** switch to enable or disable the feature, and
+a press shows up in the **Last operated by** sensor as a OneButton slot.
+The accessory itself is still not returned by `GET /devices`, so it does
+not appear as its own device in Home Assistant.
 
-### Editing the petpass allowed-pet list
+### Petpass allowed-pet list
 
-The petpass switch toggles the door's pet-pass mode on/off and exposes the
-current allowed-pet list as a read-only `allowed_pets` attribute. **Editing
-that list is not supported** — the public REST API v0.4 only documents the
-`petpass` on/off command via `/operation`, and the same speculative-command
-probing that found the door-button gap also showed the upstream silently
-no-ops unrecognized commands. Without a confirmed write path, shipping a
-"set petpass slots" service would silently fail. For now, edit slots in
-the LycheeThings mobile app; the next coordinator poll will pick up the
-new list and update the `allowed_pets` attribute.
+The petpass switch toggles the door's pet-pass mode on/off. REST API v0.5
+reports `petpass` as a plain on/off value and no longer includes the
+allowed-pet slot list, so the `allowed_pets` attribute only appears on
+backends that still send it. **Editing that list is not supported** — the
+public API only documents the `petpass` on/off command via `/operation`,
+and speculative-command probing showed the upstream silently no-ops
+unrecognized commands. Edit slots in the LycheeThings mobile app.
 
 ## Reporting bugs
 

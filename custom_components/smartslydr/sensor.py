@@ -6,7 +6,7 @@ from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
-from .helpers import iter_devices
+from .helpers import describe_operated_by, iter_devices, normalize_operated_by
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -34,6 +34,8 @@ async def async_setup_entry(hass, entry, async_add_entities):
                 entities.append(SmartSlydrSensor(dev, coordinator, cmd))
         if "status" in dev:
             entities.append(SmartSlydrStatusSensor(dev, coordinator))
+        if "operatedby" in dev:
+            entities.append(SmartSlydrOperatedBySensor(dev, coordinator))
     async_add_entities(entities)
 
 
@@ -92,3 +94,27 @@ class SmartSlydrStatusSensor(_SmartSlydrSensorBase):
     @property
     def native_value(self):
         return self._device_data().get("status")
+
+
+class SmartSlydrOperatedBySensor(_SmartSlydrSensorBase):
+    """Which source last operated the device (API v0.5 ``operatedby``).
+
+    The state is the decoded source (e.g. "Application", "RelayTag 5 via
+    Hub 6"); the raw three-digit code is kept as the ``code`` attribute
+    so automations can match on it without parsing the text.
+    """
+
+    _attr_icon = "mdi:gesture-tap-button"
+
+    def __init__(self, device, coordinator):
+        super().__init__(device, coordinator)
+        self._attr_name = "Last operated by"
+        self._attr_unique_id = f"{self._device_id}_operatedby"
+
+    @property
+    def native_value(self):
+        return describe_operated_by(self._device_data().get("operatedby"))
+
+    @property
+    def extra_state_attributes(self):
+        return {"code": normalize_operated_by(self._device_data().get("operatedby"))}

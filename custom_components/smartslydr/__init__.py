@@ -39,8 +39,9 @@ from .const import (
     SERVICE_RECALIBRATE_COVER,
 )
 from .helpers import (
+    TOGGLE_FLAGS,
     SmartSlydrCoordinatorData,
-    coerce_petpass_bool,
+    coerce_flag_bool,
     iter_devices_in_rooms,
 )
 
@@ -112,7 +113,8 @@ class SmartSlydrCoordinator(DataUpdateCoordinator):
         # Consecutive polls rejected with HTTP 429, from either endpoint.
         # Drives the rate-limit repair card and its log throttling.
         self.rate_limit_strikes = 0
-        # Consecutive non-429 /operation/get failures. Tracked separately
+        # Consecutive non-429 /operation/get failures (the flag-state
+        # fallback for devices whose /devices entry lacks them). Tracked separately
         # only so the warning that used to fire on every poll can be
         # throttled the same way.
         self.petpass_failures = 0
@@ -287,31 +289,49 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         # Successful poll - clear any stale repair cards.
         _clear_transient_issues(hass)
 
-        device_ids = [
-            dev["device_id"]
-            for dev in iter_devices_in_rooms(rooms)
-            if dev.get("device_id")
+        devices = [
+            dev for dev in iter_devices_in_rooms(rooms) if dev.get("device_id")
         ]
 
-        # /devices.petpass and /operation/get?command=petpass look like
-        # they overlap, but they're different: /devices.petpass is the
-        # *configuration* (the list of allowed-pet slot entries),
-        # while /operation/get returns the *current on/off* state of
-        # the petpass toggle. Both are needed - the switch's is_on
-        # reads this map; allowed_pets reads /devices.petpass.
+        # API v0.5 reports petpass, onebutton and voicecontrol as "0"/"1"
+        # directly in /devices, so in the normal case the flag states come
+        # for free with the poll we already made. Older backends sent
+        # /devices.petpass as a list of allowed-pet slots (configuration,
+        # not state), so for any device whose /devices entry has no
+        # parseable petpass we still ask /operation/get. onebutton and
+        # voicecontrol only fall back when /devices carries the key but in
+        # a shape we can't read; a device that omits them entirely gets no
+        # switch for them, so there is nothing to fetch.
         #
         # On a transient failure (429, network blip), retain the previous
-        # poll's petpass_states - clearing them would flip every petpass
-        # switch to OFF in the UI for one cycle, which is a worse lie
-        # than showing slightly stale data.
+        # poll's states - clearing them would flip every switch to OFF in
+        # the UI for one cycle, which is a worse lie than showing slightly
+        # stale data.
         prev = coordinator.data
-        prev_petpass = prev.petpass_states if prev is not None else {}
-        petpass_states: dict[str, bool] = dict(prev_petpass)
+        prev_states = {
+            flag: (prev.flag_states(flag) if prev is not None else {})
+            for flag in TOGGLE_FLAGS
+        }
+        states: dict[str, dict[str, bool]] = {flag: {} for flag in TOGGLE_FLAGS}
+        fallback: list[dict] = []
+        for dev in devices:
+            did = dev["device_id"]
+            for flag in TOGGLE_FLAGS:
+                if flag not in dev and flag != "petpass":
+                    continue
+                parsed = coerce_flag_bool(dev.get(flag))
+                if parsed is not None:
+                    states[flag][did] = parsed
+                    continue
+                fallback.append({"device_id": did, "command": flag})
+                # Keep last known until /operation/get answers.
+                if did in prev_states[flag]:
+                    states[flag][did] = prev_states[flag][did]
+
         rate_limited = False
-        if device_ids:
-            commands = [{"device_id": did, "command": "petpass"} for did in device_ids]
+        if fallback:
             try:
-                statuses = await client.get_status(commands)
+                statuses = await client.get_status(fallback)
             except SmartSlydrRateLimitError as err:
                 # Keep the last-known states (see above), but unlike any
                 # other failure here this one has to escalate: being
@@ -325,28 +345,36 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 _note_petpass_failure(err)
             else:
                 coordinator.petpass_failures = 0
-                # Success: replace with fresh values rather than merging,
-                # so a removed device drops out cleanly.
-                petpass_states = {}
+                # Success: drop the carried-over values for everything we
+                # asked about, so a value the backend no longer reports
+                # doesn't linger.
+                for cmd in fallback:
+                    states[cmd["command"]].pop(cmd["device_id"], None)
                 for st in statuses or []:
+                    if not isinstance(st, dict):
+                        continue
                     did = st.get("device_id")
-                    if did is None or "petpass" not in st:
+                    if did is None:
                         continue
-                    raw = st.get("petpass")
-                    parsed = coerce_petpass_bool(raw)
-                    if parsed is None:
-                        # Unrecognized shape - log once at warning and
-                        # keep the previous value if any.
-                        _LOGGER.warning(
-                            "Unrecognized petpass value for %s: %r (type %s)",
-                            did,
-                            raw,
-                            type(raw).__name__,
-                        )
-                        if did in prev_petpass:
-                            petpass_states[did] = prev_petpass[did]
-                        continue
-                    petpass_states[did] = parsed
+                    for flag in TOGGLE_FLAGS:
+                        if flag not in st:
+                            continue
+                        raw = st.get(flag)
+                        parsed = coerce_flag_bool(raw)
+                        if parsed is None:
+                            # Unrecognized shape - log at warning and
+                            # keep the previous value if any.
+                            _LOGGER.warning(
+                                "Unrecognized %s value for %s: %r (type %s)",
+                                flag,
+                                did,
+                                raw,
+                                type(raw).__name__,
+                            )
+                            if did in prev_states[flag]:
+                                states[flag][did] = prev_states[flag][did]
+                            continue
+                        states[flag][did] = parsed
 
         # This poll got through without a throttle rejection, so retire
         # the strike count and the card. Done at the end of the poll
@@ -357,7 +385,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         if not rate_limited:
             _clear_rate_limit()
 
-        return SmartSlydrCoordinatorData(rooms=rooms, petpass_states=petpass_states)
+        return SmartSlydrCoordinatorData(
+            rooms=rooms,
+            petpass_states=states["petpass"],
+            onebutton_states=states["onebutton"],
+            voicecontrol_states=states["voicecontrol"],
+        )
 
     default_interval = timedelta(seconds=scan_interval)
     coordinator = SmartSlydrCoordinator(
