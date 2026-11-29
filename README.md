@@ -110,7 +110,15 @@ entries.
 
 For each SmartSlydr device the integration creates one entry in the device
 registry, plus the entities below (only if the corresponding field appears
-in the `/devices` response):
+in the `/devices` response).
+
+Entities are discovered on every poll, not just at startup: a door added in
+the LycheeThings app, or a field a device starts reporting after a firmware
+update, gets its entities on the next poll with no restart or reload. If a
+device disappears from `/devices`, or stops reporting a field, the affected
+entities become **unavailable** instead of showing their last value. They
+are not deleted automatically; remove them from the device page if the
+change is permanent.
 
 | Entity                       | Source field    | Notes                                   |
 |------------------------------|-----------------|-----------------------------------------|

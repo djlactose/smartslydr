@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
+
+from homeassistant.core import callback
 
 from .api_client import SmartSlydrRateLimitError
 
@@ -176,3 +178,41 @@ def iter_devices(data: Any) -> Iterator[dict]:
         return
     rooms = getattr(data, "rooms", None)
     yield from iter_devices_in_rooms(rooms)
+
+
+# A platform's discovery builder: given one device dict, yield
+# (unique_id, factory) pairs for every entity that device should have.
+# Factories rather than entities so we don't construct (and throw away)
+# an entity object for every known device on every poll.
+EntityBuilder = Callable[[dict], Iterable[tuple[str, Callable[[], Any]]]]
+
+
+def async_setup_discovery(entry, coordinator, async_add_entities, build: EntityBuilder) -> None:
+    """Add entities now, then add any new ones after each coordinator poll.
+
+    Without this, entities were only created once when the entry was set
+    up, so a door added in the LycheeThings app - or a firmware update
+    that starts reporting a field like ``onebutton`` - didn't show up in
+    Home Assistant until a restart or reload. Each platform describes
+    what a device should have via ``build``; this tracks the unique_ids
+    already added so each entity is created exactly once (which also
+    dedupes a device the API lists under more than one room).
+
+    The listener is removed on unload via ``entry.async_on_unload``.
+    """
+    known: set[str] = set()
+
+    @callback
+    def _discover() -> None:
+        new = []
+        for dev in iter_devices(coordinator.data):
+            for unique_id, factory in build(dev):
+                if unique_id in known:
+                    continue
+                known.add(unique_id)
+                new.append(factory())
+        if new:
+            async_add_entities(new)
+
+    _discover()
+    entry.async_on_unload(coordinator.async_add_listener(_discover))
