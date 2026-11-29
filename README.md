@@ -194,6 +194,11 @@ returns a JSON file with the current coordinator data and entry
 options; account email, password, tokens, and MAC addresses are
 redacted.
 
+Each door's device page (**⋮ → Download diagnostics**) also offers a
+per-device file with just that door's raw `/devices` entry and its
+petpass / OneButton / Voice control states. If an entity you expect is
+missing, check whether its field (e.g. `onebutton`) appears there.
+
 > Older versions of this integration used a manually-created
 > `input_boolean.smartslydr_debug_mode` helper to gate debug logs. That
 > helper is no longer used and can be deleted.
