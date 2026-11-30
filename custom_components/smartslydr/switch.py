@@ -6,12 +6,13 @@ import time
 
 import aiohttp
 from homeassistant.components.switch import SwitchEntity
+from homeassistant.const import EntityCategory
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .api_client import SmartSlydrApiClient, SmartSlydrApiError
 from .const import DOMAIN
-from .helpers import command_error_message, iter_devices
+from .helpers import async_setup_discovery, command_error_message, iter_devices
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -25,23 +26,47 @@ _OPTIMISTIC_SAFETY_TIMEOUT_S = 120.0
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
-    """Set up SmartSlydr pet pass switches from config entry."""
+    """Set up SmartSlydr flag switches from config entry."""
     data = hass.data[DOMAIN][entry.entry_id]
     client: SmartSlydrApiClient = data["client"]
     coordinator = data["coordinator"]
 
-    entities = [
-        SmartSlydrPetpassSwitch(dev, client, coordinator)
-        for dev in iter_devices(coordinator.data)
-    ]
-    async_add_entities(entities)
+    def _build(dev):
+        did = dev.get("device_id", "")
+        # Petpass is created for every device, as it always has been: the
+        # coordinator can read its state from /operation/get even when
+        # /devices omits it. OneButton and VoiceControl (API v0.5) only
+        # get a switch once the device is known to support them - either
+        # /devices reports the field, or the coordinator's /operation/get
+        # probe got an answer - so accounts on a backend that doesn't
+        # support them don't grow dead toggles. If support appears later,
+        # the switch is added on the next poll.
+        yield f"{did}_petpass", lambda: SmartSlydrPetpassSwitch(dev, client, coordinator)
+        data = coordinator.data
+        if "onebutton" in dev or did in data.flag_states("onebutton"):
+            yield f"{did}_onebutton", lambda: SmartSlydrOneButtonSwitch(dev, client, coordinator)
+        if "voicecontrol" in dev or did in data.flag_states("voicecontrol"):
+            yield (
+                f"{did}_voicecontrol",
+                lambda: SmartSlydrVoiceControlSwitch(dev, client, coordinator),
+            )
+
+    async_setup_discovery(entry, coordinator, async_add_entities, _build)
 
 
-class SmartSlydrPetpassSwitch(CoordinatorEntity, SwitchEntity):
-    """Representation of the SmartSlydr pet pass (door) as a toggle switch."""
+class _SmartSlydrFlagSwitch(CoordinatorEntity, SwitchEntity):
+    """An on/off device flag set via /operation with value 0 or 1.
+
+    Subclasses set ``_flag`` (the API key: petpass / onebutton /
+    voicecontrol) and ``_attr_name``.
+    """
 
     _attr_has_entity_name = True
-    _attr_name = "Petpass"
+    _flag: str = ""
+    # Whether the entity requires ``_flag`` to have a known state (from
+    # /devices or /operation/get) to be available. False for petpass,
+    # which has always been shown whenever its door exists.
+    _requires_field: bool = True
 
     def __init__(self, device, client, coordinator):
         super().__init__(coordinator)
@@ -63,7 +88,7 @@ class SmartSlydrPetpassSwitch(CoordinatorEntity, SwitchEntity):
         # reached the UI at all.
         self._optimistic_is_on: bool | None = None
 
-        self._attr_unique_id = f"{self._device_id}_petpass"
+        self._attr_unique_id = f"{self._device_id}_{self._flag}"
 
     def _device_data(self) -> dict:
         for dev in iter_devices(self.coordinator.data):
@@ -80,6 +105,19 @@ class SmartSlydrPetpassSwitch(CoordinatorEntity, SwitchEntity):
         }
 
     @property
+    def available(self) -> bool:
+        if not super().available:
+            return False
+        dev = self._device_data()
+        if not dev:
+            # Device no longer on the account.
+            return False
+        if not self._requires_field or self._flag in dev:
+            return True
+        # Field absent from /devices but read via /operation/get.
+        return self._device_id in self.coordinator.data.flag_states(self._flag)
+
+    @property
     def is_on(self) -> bool:
         if self._optimistic_is_on is not None:
             return self._optimistic_is_on
@@ -87,7 +125,7 @@ class SmartSlydrPetpassSwitch(CoordinatorEntity, SwitchEntity):
 
     def _polled_is_on(self) -> bool:
         data = self.coordinator.data
-        states = data.petpass_states if data is not None else {}
+        states = data.flag_states(self._flag) if data is not None else {}
         return bool(states.get(self._device_id, False))
 
     def _handle_coordinator_update(self) -> None:
@@ -117,19 +155,13 @@ class SmartSlydrPetpassSwitch(CoordinatorEntity, SwitchEntity):
                 self._optimistic_until = None
         super()._handle_coordinator_update()
 
-    @property
-    def extra_state_attributes(self):
-        slots = self._device_data().get("petpass") or []
-        allowed = [slot.get("name") for slot in slots if isinstance(slot, dict)]
-        return {"allowed_pets": allowed}
-
     async def async_turn_on(self, **kwargs):
-        await self._send_petpass(1)
+        await self._send_flag(1)
 
     async def async_turn_off(self, **kwargs):
-        await self._send_petpass(0)
+        await self._send_flag(0)
 
-    async def _send_petpass(self, value: int) -> None:
+    async def _send_flag(self, value: int) -> None:
         # Capture the polled value as it stood BEFORE this write so the
         # update handler can detect when the backend has propagated.
         self._optimistic_baseline = self._polled_is_on()
@@ -139,7 +171,7 @@ class SmartSlydrPetpassSwitch(CoordinatorEntity, SwitchEntity):
         try:
             await self._client.set_command(
                 [{"device_id": self._device_id,
-                  "commands": [{"key": "petpass", "value": value}]}]
+                  "commands": [{"key": self._flag, "value": value}]}]
             )
         except (
             SmartSlydrApiError,
@@ -160,10 +192,46 @@ class SmartSlydrPetpassSwitch(CoordinatorEntity, SwitchEntity):
             self._optimistic_until = None
             self.async_write_ha_state()
             _LOGGER.warning(
-                "SmartSlydr petpass set failed for %s (%s): %s",
+                "SmartSlydr %s set failed for %s (%s): %s",
+                self._flag,
                 self._device_id,
                 type(err).__name__,
                 err,
             )
             raise HomeAssistantError(command_error_message(err)) from err
         self.coordinator.trigger_fast_poll()
+
+
+class SmartSlydrPetpassSwitch(_SmartSlydrFlagSwitch):
+    """The SmartSlydr pet pass (door) mode as a toggle switch."""
+
+    _flag = "petpass"
+    _attr_name = "Petpass"
+    _requires_field = False
+
+    @property
+    def extra_state_attributes(self):
+        # Backends before API v0.5 sent /devices.petpass as a list of
+        # allowed-pet slots. v0.5 sends a plain "0"/"1" instead, so the
+        # attribute only appears when the old slot list is present.
+        slots = self._device_data().get("petpass")
+        if not isinstance(slots, list):
+            return None
+        allowed = [slot.get("name") for slot in slots if isinstance(slot, dict)]
+        return {"allowed_pets": allowed}
+
+
+class SmartSlydrOneButtonSwitch(_SmartSlydrFlagSwitch):
+    """Enable/disable the device's OneButton feature (API v0.5)."""
+
+    _flag = "onebutton"
+    _attr_name = "OneButton"
+    _attr_entity_category = EntityCategory.CONFIG
+
+
+class SmartSlydrVoiceControlSwitch(_SmartSlydrFlagSwitch):
+    """Enable/disable the device's voice control feature (API v0.5)."""
+
+    _flag = "voicecontrol"
+    _attr_name = "Voice control"
+    _attr_entity_category = EntityCategory.CONFIG

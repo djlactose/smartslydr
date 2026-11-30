@@ -102,3 +102,61 @@ def test_command_error_message_handles_transport_errors() -> None:
     """Transport errors reach this too now that the catch is wider."""
     msg = command_error_message(OSError("connection reset"))
     assert "connection reset" in msg
+
+
+# --- API v0.5 additions -------------------------------------------------
+
+import pytest  # noqa: E402
+
+from custom_components.smartslydr.helpers import (  # noqa: E402
+    coerce_flag_bool,
+    describe_operated_by,
+    normalize_operated_by,
+)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("1", True), ("0", False), (1, True), (0, False), ("off", False), ("ff", False),
+     (None, None), ([{"slot": "1", "name": "Rex"}], None)],
+)
+def test_coerce_flag_bool(raw, expected) -> None:
+    assert coerce_flag_bool(raw) is expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("20", "Application"),
+        ("020", "Application"),
+        (20, "Application"),
+        ("3", "PetPass / Hub / OneButton slot 3"),
+        ("006", "PetPass / Hub / OneButton slot 6"),
+        ("104", "RelayTag 1 via Hub 4"),
+        ("506", "RelayTag 5 via Hub 6"),
+        ("007", "Unknown (007)"),
+        ("500", "Unknown (500)"),
+        ("114", "Unknown (114)"),
+        ("1234", "Unknown (1234)"),
+        ("", None),
+        (None, None),
+        ("abc", None),
+    ],
+)
+def test_describe_operated_by(raw, expected) -> None:
+    assert describe_operated_by(raw) == expected
+
+
+def test_normalize_operated_by_pads_to_three_digits() -> None:
+    assert normalize_operated_by("20") == "020"
+    assert normalize_operated_by(104) == "104"
+    assert normalize_operated_by(None) is None
+
+
+def test_flag_states_lookup() -> None:
+    data = SmartSlydrCoordinatorData(
+        rooms=[], petpass_states={"a": True}, onebutton_states={"a": False}
+    )
+    assert data.flag_states("petpass") == {"a": True}
+    assert data.flag_states("onebutton") == {"a": False}
+    assert data.flag_states("voicecontrol") == {}

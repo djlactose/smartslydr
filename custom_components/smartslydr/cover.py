@@ -20,7 +20,7 @@ from .const import (
     DOMAIN,
     MOVE_DURATION_OPTION_PREFIX,
 )
-from .helpers import command_error_message, iter_devices
+from .helpers import async_setup_discovery, command_error_message, iter_devices
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -51,12 +51,14 @@ async def async_setup_entry(hass, entry, async_add_entities):
     client: SmartSlydrApiClient = data["client"]
     coordinator = data["coordinator"]
 
-    entities = [
-        SmartSlydrCover(dev, client, coordinator)
-        for dev in iter_devices(coordinator.data)
-        if "position" in dev
-    ]
-    async_add_entities(entities)
+    def _build(dev):
+        if "position" in dev:
+            yield (
+                f"{dev['device_id']}_cover",
+                lambda: SmartSlydrCover(dev, client, coordinator),
+            )
+
+    async_setup_discovery(entry, coordinator, async_add_entities, _build)
 
 
 class SmartSlydrCover(CoordinatorEntity, CoverEntity):
@@ -119,6 +121,12 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
             "name": self._device_name,
             "manufacturer": "SmartSlydr",
         }
+
+    @property
+    def available(self) -> bool:
+        # Unavailable once the door drops out of /devices (removed from
+        # the account), instead of showing its last position forever.
+        return super().available and "position" in self._device_data()
 
     @property
     def current_cover_position(self) -> int:
