@@ -34,7 +34,11 @@ internally the domain is `smartslydr`.
   device in the Home Assistant device registry.
 - Single **DataUpdateCoordinator** drives polling: one `/devices` request per
   scan interval, regardless of entity count (plus a batched `/operation/get`
-  only for devices whose `/devices` entry doesn't carry their on/off flags).
+  only for devices whose `/devices` entry doesn't carry their on/off flags,
+  and, for the 30 seconds after a command, for the door's live position,
+  which is preferred over the cloud's stored copy in `/devices`).
+- A command the cloud answers with anything other than `"status": "success"`
+  is reported as a failed service call instead of a silent success.
 - Authentication, token refresh (with safety margin), and re-auth on refresh
   failure are handled automatically.
 
@@ -176,6 +180,10 @@ snap to the polled value).
   measures the actual elapsed time and stores it as the calibrated
   duration. Subsequent moves animate at that rate.
 - **Until calibration completes**, animation uses a 10-second default.
+  A measured or stored duration under 3 seconds is treated as a bad
+  sample and ignored, and calibration only times a move whose starting
+  position the last poll confirmed. Storing a calibration does not reload
+  the integration.
 - **Recalibration**: call the `smartslydr.recalibrate_cover` service from
   Developer Tools → Services (or wire it to a button) to clear the
   calibrated value. The next full traversal recalibrates.

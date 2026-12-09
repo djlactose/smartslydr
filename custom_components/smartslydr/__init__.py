@@ -120,6 +120,29 @@ PROBE_INTERVAL_S = 6 * 60 * 60
 # PROBE_INTERVAL_S but not on every poll.
 PROBE_RETRY_S = 10 * 60
 
+# Live position reads (issue #4). The position in /devices is the
+# cloud's stored copy, and a report showed it lagging the real door by
+# minutes - in the same window the cloud kept saying "closed" to the
+# LycheeThings app too. The v0.5 spec also documents "position" as an
+# /operation/get command that answers with a per-device status, so for
+# the FAST_POLL_DURATION_S after a command (the window where the user
+# is watching the door move) each poll asks for it there and the cover
+# prefers that answer over /devices.
+#
+# It is deliberately limited to the fast-poll window: an idle poll on
+# v0.5 data costs one request, and spending a second one on every poll
+# would double the account's request rate for every user. A fast-poll
+# window adds at most FAST_POLL_DURATION_S / FAST_POLL_INTERVAL_S + 1
+# /operation/get calls per command, the same budget every poll had
+# before v0.5.
+LIVE_POSITION_COMMAND = "position"
+# A live reading is carried past the fast-poll window only while
+# /devices still reports what it did when the reading was taken, and
+# never longer than this. The cap keeps a reading taken mid-move (a
+# door slower than the fast-poll window) from outliving its use when
+# /devices never changes.
+LIVE_POSITION_MAX_AGE_S = 15 * 60
+
 
 class SmartSlydrCoordinator(DataUpdateCoordinator):
     """Coordinator that supports a temporary fast-poll window."""
@@ -141,6 +164,10 @@ class SmartSlydrCoordinator(DataUpdateCoordinator):
         self.opget_flags: set[tuple[str, str]] = set()
         # (device_id, flag) -> monotonic time of the next support probe.
         self.next_probe: dict[tuple[str, str], float] = {}
+        # True for FAST_POLL_DURATION_S after a command. While it is set,
+        # each poll also asks /operation/get for the live door position
+        # (see LIVE_POSITION_COMMAND).
+        self.fast_poll_active = False
 
     @callback
     def trigger_fast_poll(self) -> None:
@@ -150,6 +177,7 @@ class SmartSlydrCoordinator(DataUpdateCoordinator):
         the restore (the window slides) rather than nesting timers.
         """
         self.update_interval = timedelta(seconds=FAST_POLL_INTERVAL_S)
+        self.fast_poll_active = True
         if self._restore_handle is not None:
             self._restore_handle()
         self._restore_handle = async_call_later(
@@ -160,6 +188,7 @@ class SmartSlydrCoordinator(DataUpdateCoordinator):
     @callback
     def _restore_default_interval(self, _now) -> None:
         self._restore_handle = None
+        self.fast_poll_active = False
         self.update_interval = self._default_interval
 
 
@@ -361,8 +390,35 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 if did in prev_states[flag]:
                     states[flag][did] = prev_states[flag][did]
 
+        # Live positions: carry over the previous reading while /devices
+        # still reports the value it reported when that reading was
+        # taken - i.e. while /devices hasn't caught up with or moved
+        # past it. Once /devices changes, it is newer than our reading
+        # and wins again.
+        prev_live = prev.live_positions if prev is not None else {}
+        live_positions: dict[str, tuple[int, int | None, float]] = {}
+        position_cmds: list[dict] = []
+        for dev in devices:
+            if "position" not in dev:
+                continue
+            did = dev["device_id"]
+            devices_pos = _coerce_position(dev.get("position"))
+            prev_reading = prev_live.get(did)
+            if (
+                prev_reading is not None
+                and prev_reading[1] == devices_pos
+                and now - prev_reading[2] < LIVE_POSITION_MAX_AGE_S
+            ):
+                live_positions[did] = prev_reading
+            if coordinator.fast_poll_active:
+                position_cmds.append(
+                    {"device_id": did, "command": LIVE_POSITION_COMMAND}
+                )
+
         rate_limited = False
-        if fallback:
+        if fallback or position_cmds:
+            fallback_count = len(fallback)
+            fallback.extend(position_cmds)
             try:
                 statuses = await client.get_status(fallback)
             except SmartSlydrRateLimitError as err:
@@ -385,14 +441,35 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 # Success: drop the carried-over values for everything we
                 # asked about, so a value the backend no longer reports
                 # doesn't linger.
-                for cmd in fallback:
+                for cmd in fallback[:fallback_count]:
                     states[cmd["command"]].pop(cmd["device_id"], None)
+                asked_position = {cmd["device_id"] for cmd in position_cmds}
                 for st in statuses or []:
                     if not isinstance(st, dict):
                         continue
                     did = st.get("device_id")
                     if did is None:
                         continue
+                    if did in asked_position and LIVE_POSITION_COMMAND in st:
+                        live = _coerce_position(st.get(LIVE_POSITION_COMMAND))
+                        status = str(st.get("status", "success")).strip().lower()
+                        if live is not None and status == "success":
+                            devices_pos = next(
+                                (
+                                    _coerce_position(d.get("position"))
+                                    for d in devices
+                                    if d["device_id"] == did
+                                ),
+                                None,
+                            )
+                            if devices_pos is not None and live != devices_pos:
+                                _LOGGER.debug(
+                                    "Live position for %s is %d; /devices says %d",
+                                    did,
+                                    live,
+                                    devices_pos,
+                                )
+                            live_positions[did] = (live, devices_pos, now)
                     for flag in TOGGLE_FLAGS:
                         if flag not in st:
                             continue
@@ -417,7 +494,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 # and drop any previously-supported one that has stopped
                 # answering so its switch goes unavailable rather than
                 # freezing on a stale value.
-                for cmd in fallback:
+                for cmd in fallback[:fallback_count]:
                     did, flag = cmd["device_id"], cmd["command"]
                     key = (did, flag)
                     if key not in coordinator.opget_flags and key not in probes:
@@ -452,6 +529,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             petpass_states=states["petpass"],
             onebutton_states=states["onebutton"],
             voicecontrol_states=states["voicecontrol"],
+            live_positions=live_positions,
         )
 
     default_interval = timedelta(seconds=scan_interval)
@@ -472,6 +550,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     hass.data[DOMAIN][entry.entry_id] = {
         "client": client,
         "coordinator": coordinator,
+        "reload_snapshot": _reload_snapshot(entry),
     }
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -487,9 +566,42 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     return True
 
 
+def _reload_snapshot(entry: ConfigEntry) -> tuple:
+    """The parts of an entry whose change needs a reload.
+
+    Auto-calibrated move durations are written into the options by the
+    cover itself and read back live on every command, so they don't
+    need one. Reloading on them made every calibration take every
+    entity of the entry unavailable for a moment (issue #4).
+    """
+    options = {
+        k: v
+        for k, v in entry.options.items()
+        if not k.startswith(CALIBRATED_DURATION_OPTION_PREFIX)
+    }
+    return (dict(entry.data), options)
+
+
 async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Reload the entry so the running client picks up new options."""
+    bucket = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if bucket is not None and bucket.get("reload_snapshot") == _reload_snapshot(entry):
+        _LOGGER.debug(
+            "Only calibration data changed for %s; not reloading", entry.entry_id
+        )
+        return
     await hass.config_entries.async_reload(entry.entry_id)
+
+
+def _coerce_position(value) -> int | None:
+    """Return a 0..100 position as an int, or None if it isn't one."""
+    if isinstance(value, bool):
+        return None
+    try:
+        pos = int(float(value))
+    except (TypeError, ValueError):
+        return None
+    return pos if 0 <= pos <= 100 else None
 
 
 _RECALIBRATE_SCHEMA = vol.Schema({

@@ -31,6 +31,12 @@ class SmartSlydrCoordinatorData:
     petpass_states: dict[str, bool] = field(default_factory=dict)
     onebutton_states: dict[str, bool] = field(default_factory=dict)
     voicecontrol_states: dict[str, bool] = field(default_factory=dict)
+    # device_id -> (position from /operation/get, /devices position at the
+    # time it was read, monotonic read time). Only filled after a
+    # command; see LIVE_POSITION_COMMAND in __init__.py.
+    live_positions: dict[str, tuple[int, int | None, float]] = field(
+        default_factory=dict
+    )
 
     def flag_states(self, flag: str) -> dict[str, bool]:
         """Return the device_id -> on/off map for one of TOGGLE_FLAGS."""
