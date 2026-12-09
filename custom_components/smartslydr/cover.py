@@ -20,7 +20,12 @@ from .const import (
     DOMAIN,
     MOVE_DURATION_OPTION_PREFIX,
 )
-from .helpers import async_setup_discovery, command_error_message, iter_devices
+from .helpers import (
+    async_setup_discovery,
+    command_error_message,
+    device_is_offline,
+    iter_devices,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -92,6 +97,7 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
         self._device_name = device.get("devicename", self._device_id)
         self._client = client
         self._last_set_position_at: float = 0.0
+        self._last_set_position_target: int | None = None
         self._move_task: asyncio.Task | None = None
         # Locally-held position that overrides the polled value while a
         # command is in flight (optimistic write, then interpolation).
@@ -138,8 +144,14 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
     @property
     def available(self) -> bool:
         # Unavailable once the door drops out of /devices (removed from
-        # the account), instead of showing its last position forever.
-        return super().available and "position" in self._device_data()
+        # the account), or while /devices says it is offline, instead of
+        # showing its last position as if it were current.
+        dev = self._device_data()
+        return (
+            super().available
+            and "position" in dev
+            and not device_is_offline(dev)
+        )
 
     @property
     def current_cover_position(self) -> int:
@@ -395,12 +407,18 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
         if pos is None:
             return
         now = time.monotonic()
-        if now - self._last_set_position_at < SET_POSITION_DEBOUNCE_S:
-            # Debounce hit: silently drop. Do NOT raise or write
-            # optimistic state - this is deliberate suppression, not
-            # a failure, and the API call never went out.
+        if (
+            pos == self._last_set_position_target
+            and now - self._last_set_position_at < SET_POSITION_DEBOUNCE_S
+        ):
+            # Debounce hit: a repeat of the command just sent (a bridge
+            # fanning one action out). Silently drop it. Only the same
+            # target counts - dropping any command in the window used to
+            # swallow a Close sent right after an Open, leaving the door
+            # opening with no error shown.
             return
         self._last_set_position_at = now
+        self._last_set_position_target = pos
 
         # Cancel any in-flight animation - the new command supersedes it.
         self._cancel_move_task()
@@ -427,6 +445,9 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
             # "Opening" until the next poll happens to clear it - when
             # the cause is an API throttle that poll may itself be
             # rejected, stretching a lie across several scan intervals.
+            # Forget the debounce too, so an immediate retry goes out.
+            self._last_set_position_at = 0.0
+            self._last_set_position_target = None
             self._calibration_pending = None
             self._clear_optimistic_state()
             self.async_write_ha_state()

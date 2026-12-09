@@ -125,7 +125,9 @@ update, gets its entities on the next poll with no restart or reload. If a
 device disappears from `/devices`, or stops reporting a field, the affected
 entities become **unavailable** instead of showing their last value. They
 are not deleted automatically; remove them from the device page if the
-change is permanent.
+change is permanent. While `/devices` reports a door's `status` as offline,
+its cover and switches are unavailable too; the Status sensor stays up so
+you can see why.
 
 | Entity                       | Source field    | Notes                                   |
 |------------------------------|-----------------|-----------------------------------------|

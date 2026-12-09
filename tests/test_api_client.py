@@ -400,12 +400,15 @@ async def test_html_error_body_surfaces_http_error_not_json_error(
     import aiohttp
 
     with aioresponses() as m:
-        m.post(f"{BASE}/auth", payload={"access_token": "tok"})
+        # repeat=True: a 403 makes the client sign in again and retry
+        # once, so both calls are answered twice.
+        m.post(f"{BASE}/auth", payload={"access_token": "tok"}, repeat=True)
         m.get(
             f"{BASE}/devices",
             status=403,
             body="<html><body>Forbidden</body></html>",
             content_type="text/html",
+            repeat=True,
         )
         client = SmartSlydrApiClient("u", "p", session, base_url=BASE)
         with pytest.raises(aiohttp.ClientResponseError):

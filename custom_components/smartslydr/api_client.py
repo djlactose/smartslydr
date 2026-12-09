@@ -152,7 +152,20 @@ class SmartSlydrApiClient:
             body = await _read_json("REFRESH_TOKEN", resp)
             self._log_response("REFRESH_TOKEN", resp.status, body)
             _raise_for_status("REFRESH_TOKEN", resp)
+        # A 200 that carries no new token (a Lambda error body, an HTML
+        # page, a trimmed reply) used to raise a bare KeyError/TypeError.
+        # _ensure_token didn't catch that, kept the bad refresh token and
+        # repeated the same failure on every poll and command until the
+        # entry was reloaded. Raise the integration's own error instead so
+        # _ensure_token can drop the refresh token and sign in again.
+        _raise_if_upstream_error("REFRESH_TOKEN", body)
+        if not isinstance(body, dict) or not body.get("access_token"):
+            raise SmartSlydrApiError(
+                "SmartSlydr token refresh response missing access_token"
+            )
         self._access_token = body["access_token"]
+        if body.get("refresh_token"):
+            self._refresh_token_value = body["refresh_token"]
         self._token_expires = datetime.now(timezone.utc) + TOKEN_LIFETIME
 
     async def _request_with_retry(self, label: str, perform):
@@ -196,8 +209,13 @@ class SmartSlydrApiClient:
                     try:
                         await self.refresh_token()
                         return
+                    except SmartSlydrRateLimitError:
+                        raise
                     except aiohttp.ClientResponseError as err:
                         _LOGGER.debug("Refresh token rejected (%s); re-authenticating", err.status)
+                        self._refresh_token_value = None
+                    except SmartSlydrApiError as err:
+                        _LOGGER.debug("Refresh token response unusable (%s); re-authenticating", err)
                         self._refresh_token_value = None
                     # A SmartSlydrRateLimitError deliberately propagates
                     # here rather than falling through to authenticate().
@@ -208,11 +226,36 @@ class SmartSlydrApiClient:
                     # retry it once the throttle clears.
                 await self.authenticate()
 
-    async def get_devices(self):
-        await self._ensure_token()
-        headers = {"Authorization": self._access_token}
+    async def _with_token(self, label: str, send):
+        """Run ``send(headers)`` with a valid token, re-signing in once on 401/403.
 
-        async def _do_request():
+        The token's lifetime is tracked locally, so a token the backend
+        stops accepting early (clock skew, a backend restart, a revoked
+        session) used to be sent for up to TOKEN_LIFETIME anyway: every
+        poll and command failed and the repair card blamed the backend.
+        An authorizer rejection never reaches the device, so retrying
+        once - even a state-changing command - can't actuate it twice.
+        """
+        await self._ensure_token()
+        token = self._access_token
+        try:
+            return await send({"Authorization": token})
+        except aiohttp.ClientResponseError as err:
+            if err.status not in (401, 403):
+                raise
+            _LOGGER.debug(
+                "[%s] token rejected (HTTP %s); signing in again", label, err.status
+            )
+        async with self._token_lock:
+            # Another caller may already have replaced the token.
+            if self._access_token == token:
+                self._access_token = None
+                self._token_expires = None
+        await self._ensure_token()
+        return await send({"Authorization": self._access_token})
+
+    async def get_devices(self):
+        async def _do_request(headers):
             async with self._session.get(
                 f"{self._base_url}/devices", headers=headers
             ) as resp:
@@ -221,7 +264,12 @@ class SmartSlydrApiClient:
                 _raise_for_status("GET_DEVICES", resp)
             return body
 
-        data = await self._request_with_retry("GET_DEVICES", _do_request)
+        data = await self._with_token(
+            "GET_DEVICES",
+            lambda headers: self._request_with_retry(
+                "GET_DEVICES", lambda: _do_request(headers)
+            ),
+        )
 
         _raise_if_upstream_error("GET_DEVICES", data)
 
@@ -238,11 +286,9 @@ class SmartSlydrApiClient:
         return rooms
 
     async def get_status(self, commands):
-        await self._ensure_token()
-        headers = {"Authorization": self._access_token}
         payload = {"commands": commands}
 
-        async def _do_request():
+        async def _do_request(headers):
             async with self._session.post(
                 f"{self._base_url}/operation/get", json=payload, headers=headers
             ) as resp:
@@ -251,22 +297,30 @@ class SmartSlydrApiClient:
                 _raise_for_status("GET_STATUS", resp)
             return body
 
-        data = await self._request_with_retry("GET_STATUS", _do_request)
+        data = await self._with_token(
+            "GET_STATUS",
+            lambda headers: self._request_with_retry(
+                "GET_STATUS", lambda: _do_request(headers)
+            ),
+        )
         _raise_if_upstream_error("GET_STATUS", data)
         if not isinstance(data, dict):
             return []
         return data.get("response", [])
 
     async def set_command(self, setcommands):
-        await self._ensure_token()
-        headers = {"Authorization": self._access_token}
         payload = {"setcommands": setcommands}
-        async with self._session.post(
-            f"{self._base_url}/operation", json=payload, headers=headers
-        ) as resp:
-            data = await _read_json("SET_COMMAND", resp)
-            self._log_response("SET_COMMAND", resp.status, data)
-            _raise_for_status("SET_COMMAND", resp)
+
+        async def _do_request(headers):
+            async with self._session.post(
+                f"{self._base_url}/operation", json=payload, headers=headers
+            ) as resp:
+                body = await _read_json("SET_COMMAND", resp)
+                self._log_response("SET_COMMAND", resp.status, body)
+                _raise_for_status("SET_COMMAND", resp)
+            return body
+
+        data = await self._with_token("SET_COMMAND", _do_request)
         _raise_if_upstream_error("SET_COMMAND", data)
         if not isinstance(data, dict):
             return []

@@ -12,7 +12,12 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .api_client import SmartSlydrApiClient, SmartSlydrApiError
 from .const import DOMAIN
-from .helpers import async_setup_discovery, command_error_message, iter_devices
+from .helpers import (
+    async_setup_discovery,
+    command_error_message,
+    device_is_offline,
+    iter_devices,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -111,6 +116,9 @@ class _SmartSlydrFlagSwitch(CoordinatorEntity, SwitchEntity):
         dev = self._device_data()
         if not dev:
             # Device no longer on the account.
+            return False
+        if device_is_offline(dev):
+            # The flag can't be read or set while the door is offline.
             return False
         if not self._requires_field or self._flag in dev:
             return True

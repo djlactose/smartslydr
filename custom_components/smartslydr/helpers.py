@@ -152,6 +152,19 @@ def command_error_message(err: Exception) -> str:
     return f"SmartSlydr command failed: {err}"
 
 
+def device_is_offline(dev: Any) -> bool:
+    """True when /devices says the door is offline.
+
+    /devices carries a free-text ``status`` ("device is online" in the
+    v0.5 spec). Only an explicit "offline" counts, so a backend that
+    omits the field or words it differently keeps the entity available.
+    """
+    if not isinstance(dev, dict):
+        return False
+    status = dev.get("status")
+    return isinstance(status, str) and "offline" in status.lower()
+
+
 def iter_devices_in_rooms(rooms: Any) -> Iterator[dict]:
     """Yield each device dict from a room_lists payload, defensively.
 
