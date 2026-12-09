@@ -1,12 +1,12 @@
 # config/custom_components/smartslydr/__init__.py
 
 import asyncio
+import inspect
 import logging
 import time
 from datetime import timedelta
 
 import aiohttp
-import voluptuous as vol
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall, callback
@@ -19,6 +19,7 @@ from homeassistant.helpers import (
 )
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.service import async_extract_entity_ids
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api_client import (
@@ -43,6 +44,7 @@ from .helpers import (
     TOGGLE_FLAGS,
     SmartSlydrCoordinatorData,
     coerce_flag_bool,
+    coerce_position,
     iter_devices_in_rooms,
 )
 
@@ -74,11 +76,21 @@ RATE_LIMIT_STRIKES = 5
 RATE_LIMIT_LOG_EVERY = 50
 
 
-def _create_issue(hass: HomeAssistant, key: str) -> None:
+def _issue_id(key: str, entry: ConfigEntry) -> str:
+    """Repair issue id for one config entry.
+
+    Issue ids used to be global, so with two SmartSlydr accounts one
+    account's successful poll deleted the other account's card, and the
+    fix flow refreshed (or reset the URL of) every account at once.
+    """
+    return f"{key}_{entry.entry_id}"
+
+
+def _create_issue(hass: HomeAssistant, entry: ConfigEntry, key: str) -> None:
     ir.async_create_issue(
         hass,
         DOMAIN,
-        key,
+        _issue_id(key, entry),
         # Fixable so the card has a "Submit" button that runs a retry
         # via repairs.py instead of only the dismiss-forever "Ignore"
         # button. Submit doesn't mark the issue dismissed-by-version,
@@ -86,11 +98,27 @@ def _create_issue(hass: HomeAssistant, key: str) -> None:
         is_fixable=True,
         severity=ir.IssueSeverity.WARNING,
         translation_key=key,
+        translation_placeholders={"title": entry.title},
+        data={"entry_id": entry.entry_id},
     )
 
 
-def _clear_transient_issues(hass: HomeAssistant) -> None:
+def _clear_transient_issues(hass: HomeAssistant, entry: ConfigEntry) -> None:
     for key in _TRANSIENT_ISSUES:
+        ir.async_delete_issue(hass, DOMAIN, _issue_id(key, entry))
+
+
+_ENTRY_ISSUES = (*_TRANSIENT_ISSUES, ISSUE_RATE_LIMITED, ISSUE_POLLING_DISABLED)
+
+
+def _delete_entry_issues(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    for key in _ENTRY_ISSUES:
+        ir.async_delete_issue(hass, DOMAIN, _issue_id(key, entry))
+
+
+def _delete_legacy_issues(hass: HomeAssistant) -> None:
+    """Drop cards left under the old global (account-less) issue ids."""
+    for key in (*_TRANSIENT_ISSUES, ISSUE_RATE_LIMITED):
         ir.async_delete_issue(hass, DOMAIN, key)
 
 
@@ -231,6 +259,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     client = SmartSlydrApiClient(username, password, session, base_url=base_url)
 
     hass.data.setdefault(DOMAIN, {})
+    _delete_legacy_issues(hass)
 
     # Clamp rather than trust the stored value. The options flow used to
     # accept a 10s minimum, so entries configured under the old schema
@@ -263,7 +292,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                 scan_interval,
                 err,
             )
-            _create_issue(hass, ISSUE_RATE_LIMITED)
+            _create_issue(hass, entry, ISSUE_RATE_LIMITED)
             return
         if strikes % RATE_LIMIT_LOG_EVERY == 0:
             _LOGGER.warning(
@@ -282,7 +311,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
                     coordinator.rate_limit_strikes,
                 )
             coordinator.rate_limit_strikes = 0
-        ir.async_delete_issue(hass, DOMAIN, ISSUE_RATE_LIMITED)
+        ir.async_delete_issue(hass, DOMAIN, _issue_id(ISSUE_RATE_LIMITED, entry))
 
     @callback
     def _note_petpass_failure(err: Exception) -> None:
@@ -318,14 +347,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             # (no upstream payload echo), safe to surface. Also signal a
             # repair issue so the user sees a clear "this is server-side"
             # explanation on the integration page.
-            _create_issue(hass, ISSUE_UPSTREAM_UNEXPECTED)
+            _create_issue(hass, entry, ISSUE_UPSTREAM_UNEXPECTED)
             raise UpdateFailed(str(err)) from err
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as err:
             # aiohttp.ClientError is the parent of ClientResponseError,
             # ClientConnectorError, and aiohttp.InvalidURL. OSError covers
             # raw socket/DNS errors that aren't always wrapped. Any of
             # these warrants a repair card with the URL-reset fix flow.
-            _create_issue(hass, ISSUE_UPSTREAM_UNAVAILABLE)
+            _create_issue(hass, entry, ISSUE_UPSTREAM_UNAVAILABLE)
             _LOGGER.warning(
                 "SmartSlydr backend unreachable (%s): %s",
                 type(err).__name__,
@@ -337,12 +366,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             # repair card so the user has access to the URL-reset fix
             # flow if that turns out to be the underlying cause; the full
             # traceback hits the log so the bug stays diagnosable.
-            _create_issue(hass, ISSUE_UPSTREAM_UNAVAILABLE)
+            _create_issue(hass, entry, ISSUE_UPSTREAM_UNAVAILABLE)
             _LOGGER.exception("Unexpected error fetching devices")
             raise UpdateFailed("Error fetching devices") from err
 
         # Successful poll - clear any stale repair cards.
-        _clear_transient_issues(hass)
+        _clear_transient_issues(hass, entry)
 
         devices = [
             dev for dev in iter_devices_in_rooms(rooms) if dev.get("device_id")
@@ -586,7 +615,7 @@ def _async_check_polling_disabled(hass: HomeAssistant, entry: ConfigEntry) -> No
     HA reloads the entry when the option changes, so this runs again
     and clears the card once polling is back on.
     """
-    issue_id = f"{ISSUE_POLLING_DISABLED}_{entry.entry_id}"
+    issue_id = _issue_id(ISSUE_POLLING_DISABLED, entry)
     if not entry.pref_disable_polling:
         ir.async_delete_issue(hass, DOMAIN, issue_id)
         return
@@ -636,20 +665,21 @@ async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> Non
     await hass.config_entries.async_reload(entry.entry_id)
 
 
-def _coerce_position(value) -> int | None:
-    """Return a 0..100 position as an int, or None if it isn't one."""
-    if isinstance(value, bool):
-        return None
-    try:
-        pos = int(float(value))
-    except (TypeError, ValueError):
-        return None
-    return pos if 0 <= pos <= 100 else None
+# Kept under its old name for callers and tests that import it from here.
+_coerce_position = coerce_position
 
 
-_RECALIBRATE_SCHEMA = vol.Schema({
-    vol.Required("entity_id"): cv.entity_ids,
-})
+_RECALIBRATE_SCHEMA = cv.make_entity_service_schema({})
+
+# Newer Home Assistant releases drop the hass argument from this helper;
+# pass it only where the installed version still takes it.
+_EXTRACT_TAKES_HASS = "hass" in inspect.signature(async_extract_entity_ids).parameters
+
+
+async def _extract_entity_ids(hass: HomeAssistant, call: ServiceCall) -> set[str]:
+    if _EXTRACT_TAKES_HASS:
+        return await async_extract_entity_ids(hass, call)
+    return await async_extract_entity_ids(call)
 
 
 def _async_register_services(hass: HomeAssistant) -> None:
@@ -659,9 +689,17 @@ def _async_register_services(hass: HomeAssistant) -> None:
 
     async def _handle_recalibrate(call: ServiceCall) -> None:
         ent_reg = er.async_get(hass)
-        for entity_id in call.data["entity_id"]:
+        # Resolves entity, device, area, floor and label targets alike.
+        # Reading call.data["entity_id"] directly made the service fail
+        # (or do nothing) when the UI's target picker sent an area or
+        # device instead of entities.
+        for entity_id in sorted(await _extract_entity_ids(hass, call)):
             entity = ent_reg.async_get(entity_id)
             if entity is None or entity.domain != "cover":
+                continue
+            # An area or label target also sweeps in other integrations'
+            # covers; leave those alone.
+            if entity.platform != DOMAIN:
                 continue
             if not entity.unique_id.endswith("_cover"):
                 continue
@@ -691,6 +729,9 @@ def _async_register_services(hass: HomeAssistant) -> None:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry):
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
+        # The cards describe a live poll loop that no longer exists; a
+        # reload re-raises whichever still apply on its first refresh.
+        _delete_entry_issues(hass, entry)
         bucket = hass.data[DOMAIN].pop(entry.entry_id, None)
         coordinator = bucket.get("coordinator") if bucket else None
         # Cancel any in-flight fast-poll restore so we don't leak the timer.
@@ -698,6 +739,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry):
             coordinator._restore_handle()
             coordinator._restore_handle = None
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Remove the entry's repair cards when the account is deleted."""
+    _delete_entry_issues(hass, entry)
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

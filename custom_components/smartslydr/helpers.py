@@ -90,6 +90,17 @@ def coerce_flag_bool(value) -> bool | None:
 coerce_petpass_bool = coerce_flag_bool
 
 
+def coerce_position(value) -> int | None:
+    """Return a 0..100 position as an int, or None if it isn't one."""
+    if isinstance(value, bool):
+        return None
+    try:
+        pos = int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return pos if 0 <= pos <= 100 else None
+
+
 def describe_operated_by(value) -> str | None:
     """Decode an API v0.5 ``operatedby`` code into a readable source.
 

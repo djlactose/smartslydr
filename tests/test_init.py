@@ -49,7 +49,7 @@ async def test_unexpected_response_creates_repair_issue(
         await hass.async_block_till_done()
 
     issue_reg = ir.async_get(hass)
-    issue = issue_reg.async_get_issue(DOMAIN, ISSUE_UPSTREAM_UNEXPECTED)
+    issue = issue_reg.async_get_issue(DOMAIN, f"{ISSUE_UPSTREAM_UNEXPECTED}_{entry.entry_id}")
     assert issue is not None
     assert issue.severity == ir.IssueSeverity.WARNING
 
@@ -60,6 +60,15 @@ async def test_successful_poll_clears_repair_issue(hass: HomeAssistant) -> None:
 
     # Pre-create a stale repair issue, then verify it disappears after a
     # successful coordinator update.
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        f"{ISSUE_UPSTREAM_UNEXPECTED}_{entry.entry_id}",
+        is_fixable=False,
+        severity=ir.IssueSeverity.WARNING,
+        translation_key=ISSUE_UPSTREAM_UNEXPECTED,
+    )
+    # A card left under the old global id by an earlier version goes too.
     ir.async_create_issue(
         hass,
         DOMAIN,
@@ -83,6 +92,7 @@ async def test_successful_poll_clears_repair_issue(hass: HomeAssistant) -> None:
         await hass.async_block_till_done()
 
     issue_reg = ir.async_get(hass)
+    assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_UPSTREAM_UNEXPECTED}_{entry.entry_id}") is None
     assert issue_reg.async_get_issue(DOMAIN, ISSUE_UPSTREAM_UNEXPECTED) is None
 
 
@@ -114,7 +124,7 @@ async def test_invalid_url_creates_unavailable_issue(hass: HomeAssistant) -> Non
         await hass.async_block_till_done()
 
     issue_reg = ir.async_get(hass)
-    issue = issue_reg.async_get_issue(DOMAIN, ISSUE_UPSTREAM_UNAVAILABLE)
+    issue = issue_reg.async_get_issue(DOMAIN, f"{ISSUE_UPSTREAM_UNAVAILABLE}_{entry.entry_id}")
     assert issue is not None
     assert issue.severity == ir.IssueSeverity.WARNING
 
@@ -137,5 +147,5 @@ async def test_oserror_creates_unavailable_issue(hass: HomeAssistant) -> None:
         await hass.async_block_till_done()
 
     issue_reg = ir.async_get(hass)
-    issue = issue_reg.async_get_issue(DOMAIN, ISSUE_UPSTREAM_UNAVAILABLE)
+    issue = issue_reg.async_get_issue(DOMAIN, f"{ISSUE_UPSTREAM_UNAVAILABLE}_{entry.entry_id}")
     assert issue is not None

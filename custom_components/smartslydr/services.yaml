@@ -9,13 +9,3 @@ recalibrate_cover:
     entity:
       domain: cover
       integration: smartslydr
-  fields:
-    entity_id:
-      name: Cover
-      description: Cover entity (or entities) to recalibrate.
-      required: true
-      selector:
-        entity:
-          domain: cover
-          integration: smartslydr
-          multiple: true

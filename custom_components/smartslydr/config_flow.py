@@ -37,10 +37,12 @@ class SmartSlydrConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     def __init__(self):
         self._reauth_username: str | None = None
 
-    async def _validate_credentials(self, username: str, password: str):
+    async def _validate_credentials(
+        self, username: str, password: str, base_url: str = DEFAULT_BASE_URL
+    ):
         """Run /auth against the SmartSlydr API. Returns an error key or None."""
         session = async_get_clientsession(self.hass)
-        client = SmartSlydrApiClient(username, password, session)
+        client = SmartSlydrApiClient(username, password, session, base_url=base_url)
         try:
             await client.authenticate()
         except SmartSlydrAuthError:
@@ -97,8 +99,15 @@ class SmartSlydrConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_reauth_confirm(self, user_input=None):
         errors = {}
         if user_input is not None and self._reauth_username:
+            # Check the new password against the API the entry actually
+            # uses. Validating against the default URL rejected a correct
+            # password for anyone on a custom base URL (or accepted one
+            # the custom endpoint would then refuse).
+            base_url = self._get_reauth_entry().options.get(
+                CONF_BASE_URL, DEFAULT_BASE_URL
+            )
             err = await self._validate_credentials(
-                self._reauth_username, user_input[CONF_PASSWORD]
+                self._reauth_username, user_input[CONF_PASSWORD], base_url
             )
             if err:
                 errors["base"] = err

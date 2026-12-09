@@ -97,7 +97,7 @@ async def test_sustained_rate_limit_creates_repair_issue(
         await hass.async_block_till_done()
 
         issue_reg = ir.async_get(hass)
-        assert issue_reg.async_get_issue(DOMAIN, ISSUE_RATE_LIMITED) is None
+        assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_RATE_LIMITED}_{entry.entry_id}") is None
 
         get_status.side_effect = SmartSlydrRateLimitError("HTTP 429")
         coordinator = _coordinator(hass, entry)
@@ -106,12 +106,12 @@ async def test_sustained_rate_limit_creates_repair_issue(
         for _ in range(RATE_LIMIT_STRIKES - 1):
             await coordinator.async_refresh()
         await hass.async_block_till_done()
-        assert issue_reg.async_get_issue(DOMAIN, ISSUE_RATE_LIMITED) is None
+        assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_RATE_LIMITED}_{entry.entry_id}") is None
 
         await coordinator.async_refresh()
         await hass.async_block_till_done()
 
-    issue = issue_reg.async_get_issue(DOMAIN, ISSUE_RATE_LIMITED)
+    issue = issue_reg.async_get_issue(DOMAIN, f"{ISSUE_RATE_LIMITED}_{entry.entry_id}")
     assert issue is not None
     assert issue.severity == ir.IssueSeverity.WARNING
 
@@ -134,14 +134,14 @@ async def test_rate_limit_issue_clears_once_a_poll_gets_through(
         await hass.async_block_till_done()
 
         issue_reg = ir.async_get(hass)
-        assert issue_reg.async_get_issue(DOMAIN, ISSUE_RATE_LIMITED) is not None
+        assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_RATE_LIMITED}_{entry.entry_id}") is not None
 
         get_status.side_effect = None
         get_status.return_value = []
         await coordinator.async_refresh()
         await hass.async_block_till_done()
 
-    assert issue_reg.async_get_issue(DOMAIN, ISSUE_RATE_LIMITED) is None
+    assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_RATE_LIMITED}_{entry.entry_id}") is None
     assert coordinator.rate_limit_strikes == 0
 
 
@@ -173,7 +173,7 @@ async def test_successful_devices_poll_does_not_clear_rate_limit_issue(
     # /devices succeeded on every one of those polls, so the poll itself
     # still counts as a success - the card is what carries the signal.
     assert coordinator.last_update_success is True
-    assert issue_reg.async_get_issue(DOMAIN, ISSUE_RATE_LIMITED) is not None
+    assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_RATE_LIMITED}_{entry.entry_id}") is not None
 
 
 @pytest.mark.asyncio
@@ -191,8 +191,8 @@ async def test_rate_limited_devices_call_does_not_blame_the_backend(
         await hass.async_block_till_done()
 
     issue_reg = ir.async_get(hass)
-    assert issue_reg.async_get_issue(DOMAIN, ISSUE_UPSTREAM_UNAVAILABLE) is None
-    assert issue_reg.async_get_issue(DOMAIN, ISSUE_UPSTREAM_UNEXPECTED) is None
+    assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_UPSTREAM_UNAVAILABLE}_{entry.entry_id}") is None
+    assert issue_reg.async_get_issue(DOMAIN, f"{ISSUE_UPSTREAM_UNEXPECTED}_{entry.entry_id}") is None
 
 
 @pytest.mark.asyncio

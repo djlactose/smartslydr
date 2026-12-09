@@ -182,16 +182,21 @@ against the polled position every few seconds (drift > 10 % triggers a
 snap to the polled value).
 
 - **Auto-calibration**: the first full open or close (0 → 100 or 100 → 0)
-  measures the actual elapsed time and stores it as the calibrated
-  duration. Subsequent moves animate at that rate.
+  measures how long the door took and stores it as the calibrated
+  duration. Because polls only come every few seconds, the time is
+  estimated from the last poll that caught the door on its way, not
+  taken from the poll that first saw it arrive. Subsequent moves
+  animate at that rate, and a partial move animates over its share of
+  the full time (a 20 % move over a fifth of it).
 - **Until calibration completes**, animation uses a 10-second default.
   A measured or stored duration under 3 seconds is treated as a bad
   sample and ignored, and calibration only times a move whose starting
   position the last poll confirmed. Storing a calibration does not reload
   the integration.
 - **Recalibration**: call the `smartslydr.recalibrate_cover` service from
-  Developer Tools → Services (or wire it to a button) to clear the
-  calibrated value. The next full traversal recalibrates.
+  Developer Tools → Actions (or wire it to a button) to clear the
+  calibrated value. Target the cover entities, or a device or area that
+  holds them. The next full traversal recalibrates.
 - **Manual override**: an advanced user can put
   `move_duration_<device_id>: <seconds>` directly into the entry's
   options (via HA's `core.config_entries` storage); the override beats

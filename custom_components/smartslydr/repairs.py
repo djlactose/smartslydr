@@ -19,16 +19,20 @@ class _UpstreamFixFlow(RepairsFlow):
 
     Two paths depending on the entry state:
 
-    - If no entry has a customized base_url, the flow is a simple
-      confirm-and-retry. Clicking Submit triggers a coordinator
-      refresh on each entry; if the next poll succeeds, the
-      _async_update_data success path calls async_delete_issue and
-      the card clears.
+    Each card belongs to one config entry (its issue data carries the
+    entry id), so the flow only touches that account. Cards raised
+    before issues were per-entry carry no entry id and fall back to
+    every SmartSlydr entry.
 
-    - If at least one entry has a non-default base_url (often the
-      cause of "unreachable" repairs after a misconfiguration), the
-      form additionally offers a "Reset to default URL" toggle. With
-      that selected, the flow strips CONF_BASE_URL from each entry's
+    - If the entry has the default base_url, the flow is a simple
+      confirm-and-retry. Clicking Submit triggers a coordinator
+      refresh; if the next poll succeeds, the _async_update_data
+      success path calls async_delete_issue and the card clears.
+
+    - If the entry has a non-default base_url (often the cause of
+      "unreachable" repairs after a misconfiguration), the form
+      additionally offers a "Reset to default URL" toggle. With that
+      selected, the flow strips CONF_BASE_URL from the entry's
       options; the options-update listener registered in
       ``async_setup_entry`` then reloads the entry against the
       default URL.
@@ -38,13 +42,20 @@ class _UpstreamFixFlow(RepairsFlow):
     back the card comes back too.
     """
 
-    def __init__(self, issue_id: str) -> None:
+    def __init__(self, issue_id: str, entry_id: str | None = None) -> None:
         self._issue_id = issue_id
+        self._entry_id = entry_id
+
+    def _entries(self):
+        entries = self.hass.config_entries.async_entries(DOMAIN)
+        if self._entry_id is None:
+            return entries
+        return [entry for entry in entries if entry.entry_id == self._entry_id]
 
     def _non_default_entries(self):
         return [
             entry
-            for entry in self.hass.config_entries.async_entries(DOMAIN)
+            for entry in self._entries()
             if entry.options.get(CONF_BASE_URL, DEFAULT_BASE_URL) != DEFAULT_BASE_URL
         ]
 
@@ -99,7 +110,7 @@ class _UpstreamFixFlow(RepairsFlow):
         )
 
     async def _refresh_all(self) -> None:
-        for entry in self.hass.config_entries.async_entries(DOMAIN):
+        for entry in self._entries():
             bucket = self.hass.data.get(DOMAIN, {}).get(entry.entry_id)
             if not bucket:
                 continue
@@ -115,4 +126,7 @@ async def async_create_fix_flow(
     issue_id: str,
     data: dict[str, Any] | None,
 ) -> RepairsFlow:
-    return _UpstreamFixFlow(issue_id)
+    entry_id = data.get("entry_id") if data else None
+    return _UpstreamFixFlow(
+        issue_id, entry_id if isinstance(entry_id, str) else None
+    )

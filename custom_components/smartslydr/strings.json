@@ -45,7 +45,7 @@
     },
     "issues": {
         "upstream_unexpected_response": {
-            "title": "SmartSlydr backend returned an unexpected response",
+            "title": "SmartSlydr backend returned an unexpected response ({title})",
             "fix_flow": {
                 "step": {
                     "confirm": {
@@ -63,7 +63,7 @@
             }
         },
         "rate_limited": {
-            "title": "SmartSlydr is rate-limiting this account",
+            "title": "SmartSlydr is rate-limiting this account ({title})",
             "fix_flow": {
                 "step": {
                     "confirm": {
@@ -81,7 +81,7 @@
             }
         },
         "upstream_unavailable": {
-            "title": "SmartSlydr backend is unreachable",
+            "title": "SmartSlydr backend is unreachable ({title})",
             "fix_flow": {
                 "step": {
                     "confirm": {
@@ -106,13 +106,7 @@
     "services": {
         "recalibrate_cover": {
             "name": "Recalibrate cover move duration",
-            "description": "Clear the auto-calibrated move duration for one or more SmartSlydr cover entities. The next full open or close traversal will measure a new duration. Manual overrides set in the integration's options are preserved.",
-            "fields": {
-                "entity_id": {
-                    "name": "Cover",
-                    "description": "Cover entity (or entities) to recalibrate."
-                }
-            }
+            "description": "Clear the auto-calibrated move duration for one or more SmartSlydr cover entities. The next full open or close traversal will measure a new duration. Manual overrides set in the integration's options are preserved."
         }
     }
 }

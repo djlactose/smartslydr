@@ -22,6 +22,7 @@ from .const import (
 )
 from .helpers import (
     async_setup_discovery,
+    coerce_position,
     command_error_message,
     device_is_offline,
     iter_devices,
@@ -154,7 +155,7 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
         )
 
     @property
-    def current_cover_position(self) -> int:
+    def current_cover_position(self) -> int | None:
         # The optimistic override takes precedence while a command is in
         # flight (optimistic write or live interpolation); fall through
         # to the last polled value otherwise.
@@ -163,22 +164,32 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
         return self._polled_position()
 
     @property
-    def is_closed(self) -> bool:
-        return self.current_cover_position == 0
+    def is_closed(self) -> bool | None:
+        position = self.current_cover_position
+        if position is None:
+            return None
+        return position == 0
 
-    def _polled_position(self) -> int:
+    def _polled_position(self) -> int | None:
         """Return the position from the last coordinator poll, ignoring overrides.
 
         A live reading from /operation/get (taken after a command) wins
         over the stored /devices value; the coordinator drops it once
         /devices moves on. See LIVE_POSITION_COMMAND in __init__.py.
+
+        None when the cloud sent no usable position (missing, null, out
+        of range or not a number). That shows as an unknown state rather
+        than a door reported closed, and a non-numeric value no longer
+        raises out of every state write.
         """
         data = self.coordinator.data
         live = getattr(data, "live_positions", {}) if data is not None else {}
         reading = live.get(self._device_id)
         if reading is not None:
-            return reading[0]
-        return int(self._device_data().get("position", 0) or 0)
+            live_pos = coerce_position(reading[0])
+            if live_pos is not None:
+                return live_pos
+        return coerce_position(self._device_data().get("position"))
 
     def _move_duration_seconds(self) -> float:
         """Resolve the move duration: manual override > calibrated > default."""
@@ -267,7 +278,8 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
         # optimistic or stale value; if the door was really somewhere
         # else (or already at the target), the "traversal" we'd time
         # isn't one.
-        if abs(self._polled_position() - start) > 2:
+        polled = self._polled_position()
+        if polled is None or abs(polled - start) > 2:
             self._calibration_pending = None
             return
         duration = self._move_duration_seconds()
@@ -276,6 +288,9 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
             "target": target,
             "t_start": time.monotonic(),
             "expires_at": time.monotonic() + duration * 3.0,
+            # (monotonic time, position) of the last poll that showed
+            # the door short of its target.
+            "last_sample": None,
         }
 
     def _check_calibration(self) -> None:
@@ -296,18 +311,54 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
             self._calibration_pending = None
             return
         polled = self._polled_position()
-        if abs(polled - cal["target"]) <= 2:
-            observed = now - cal["t_start"]
-            self._calibration_pending = None
-            if observed < MIN_CALIBRATED_DURATION_S:
-                _LOGGER.debug(
-                    "Calibration sample for %s discarded: %.2fs is too short "
-                    "to be a real traversal",
-                    self._device_id,
-                    observed,
-                )
-                return
-            self._persist_calibration(observed)
+        if polled is None:
+            return
+        if abs(polled - cal["target"]) > 2:
+            cal["last_sample"] = (now, polled)
+            return
+        observed = self._estimate_traversal(cal, now)
+        self._calibration_pending = None
+        if observed < MIN_CALIBRATED_DURATION_S:
+            _LOGGER.debug(
+                "Calibration sample for %s discarded: %.2fs is too short "
+                "to be a real traversal",
+                self._device_id,
+                observed,
+            )
+            return
+        self._persist_calibration(observed)
+
+    @staticmethod
+    def _estimate_traversal(cal: dict, now: float) -> float:
+        """Estimate how long the door took from the command to its target.
+
+        The door got there some time after the last poll that saw it
+        short of the target, not at the poll that first saw it arrive.
+        Timing to the arriving poll always overshot, by up to a whole
+        poll interval, so every calibration made moves animate slower
+        than the door. Polls only come every 10 s or so, which is a big
+        share of a door's travel time.
+
+        - Last poll caught the door mid-move: extrapolate from its
+          progress then, held between that poll and this one.
+        - Last poll still saw it at the start: it arrived somewhere
+          between that poll and this one; take the middle.
+        - No poll in between: all we know is this one.
+        """
+        elapsed = now - cal["t_start"]
+        sample = cal.get("last_sample")
+        if not sample:
+            return elapsed
+        t_prev, pos_prev = sample
+        elapsed_prev = t_prev - cal["t_start"]
+        span = abs(cal["target"] - cal["start"]) or 100
+        progress = abs(pos_prev - cal["start"]) / span
+        if progress <= 0.02:
+            return (elapsed_prev + elapsed) / 2
+        if progress >= 1:
+            return elapsed
+        estimate = elapsed_prev / progress
+        return min(max(estimate, elapsed_prev), elapsed)
 
     def _persist_calibration(self, duration: float) -> None:
         entry = self.coordinator.config_entry
@@ -330,13 +381,18 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
 
         if self._move_task and not self._move_task.done():
             # Animation is running. Reconcile if it has drifted from
-            # truth; otherwise let it keep ticking.
+            # truth; otherwise let it keep ticking. A poll with no usable
+            # position says nothing either way, so it leaves it running.
             estimated = (
                 self._optimistic_position
                 if self._optimistic_position is not None
                 else polled
             )
-            if abs(polled - estimated) > _RECONCILE_DRIFT and not (
+            if (
+                polled is not None
+                and estimated is not None
+                and abs(polled - estimated) > _RECONCILE_DRIFT
+            ) and not (
                 self._still_at_origin(polled)
             ):
                 _LOGGER.debug(
@@ -427,6 +483,12 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
         # then ticks the position toward `pos`; real state lands on the
         # next (fast-poll) coordinator refresh.
         start = self.current_cover_position
+        if start is None:
+            # No known position to animate from (the cloud sent none).
+            # Send the command and let the next poll report where the
+            # door ended up.
+            await self._send_without_animation(pos)
+            return
         self._optimistic_position = start  # baseline
         self._attr_is_opening = pos > start
         self._attr_is_closing = pos < start
@@ -453,11 +515,29 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
             self.async_write_ha_state()
             raise
 
-        duration = self._move_duration_seconds()
+        # The calibrated duration is for the full 0-100 travel; a partial
+        # move covers only its share. Animating every move over the full
+        # time made a 20% move crawl for five times as long as the door
+        # took, then jump when the next poll landed.
+        duration = self._move_duration_seconds() * abs(pos - start) / 100
         self._move_origin = (start, self.hass.loop.time())
         self._move_task = self.hass.async_create_task(
             self._animate_to(start, pos, duration)
         )
+        self.coordinator.trigger_fast_poll()
+
+    async def _send_without_animation(self, pos: int) -> None:
+        self._calibration_pending = None
+        self._clear_optimistic_state()
+        self.async_write_ha_state()
+        try:
+            await self._send_command(
+                [{"key": COMMAND_POSITION, "value": pos}]
+            )
+        except HomeAssistantError:
+            self._last_set_position_at = 0.0
+            self._last_set_position_target = None
+            raise
         self.coordinator.trigger_fast_poll()
 
     async def async_will_remove_from_hass(self) -> None:
