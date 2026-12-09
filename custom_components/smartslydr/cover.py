@@ -44,6 +44,14 @@ _TICK_INTERVAL = 0.5
 # truth. Catches motor jams, manual overrides, and bad calibration.
 _RECONCILE_DRIFT = 10
 
+# No sliding door crosses its full travel this fast. An observed
+# "traversal" shorter than this is the cloud echoing the commanded
+# position, or a door that was already at the target, not a real
+# measurement - a stored value of 0.29s was seen in the wild (issue
+# #4) and made every move animate to its target in one second. Shorter
+# samples are discarded, and a stored value below it is ignored.
+MIN_CALIBRATED_DURATION_S = 3.0
+
 
 async def async_setup_entry(hass, entry, async_add_entities):
     """Set up SmartSlydr covers (doors/blinds) from config entry."""
@@ -101,6 +109,11 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
         # full-range moves (0->100 or 100->0); cleared on success,
         # interruption, or timeout.
         self._calibration_pending: dict | None = None
+        # Start position and loop time of the move being animated, so a
+        # poll that still shows the door at its start (it hasn't begun
+        # moving yet, or the cloud hasn't caught up) doesn't snap the
+        # card back. See _handle_coordinator_update.
+        self._move_origin: tuple[int, float] | None = None
 
         # Suffix the unique_id so it doesn't collide with the device-
         # registry identifier and leaves room for future per-device
@@ -135,14 +148,24 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
         # to the last polled value otherwise.
         if self._optimistic_position is not None:
             return self._optimistic_position
-        return int(self._device_data().get("position", 0) or 0)
+        return self._polled_position()
 
     @property
     def is_closed(self) -> bool:
         return self.current_cover_position == 0
 
     def _polled_position(self) -> int:
-        """Return the position from the last coordinator poll, ignoring overrides."""
+        """Return the position from the last coordinator poll, ignoring overrides.
+
+        A live reading from /operation/get (taken after a command) wins
+        over the stored /devices value; the coordinator drops it once
+        /devices moves on. See LIVE_POSITION_COMMAND in __init__.py.
+        """
+        data = self.coordinator.data
+        live = getattr(data, "live_positions", {}) if data is not None else {}
+        reading = live.get(self._device_id)
+        if reading is not None:
+            return reading[0]
         return int(self._device_data().get("position", 0) or 0)
 
     def _move_duration_seconds(self) -> float:
@@ -160,9 +183,13 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
         )
         if calibrated:
             try:
-                return max(1.0, float(calibrated))
+                value = float(calibrated)
             except (TypeError, ValueError):
-                pass
+                value = 0.0
+            # A sub-floor value is a bad sample stored by an older
+            # version; fall back to the default rather than trust it.
+            if value >= MIN_CALIBRATED_DURATION_S:
+                return value
         return DEFAULT_MOVE_DURATION
 
     def _clear_optimistic_state(self) -> None:
@@ -223,6 +250,14 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
         if (start, target) not in ((0, 100), (100, 0)):
             self._calibration_pending = None
             return
+        # Only time a move whose starting point the last poll actually
+        # confirmed. `start` is what the card shows, which can be an
+        # optimistic or stale value; if the door was really somewhere
+        # else (or already at the target), the "traversal" we'd time
+        # isn't one.
+        if abs(self._polled_position() - start) > 2:
+            self._calibration_pending = None
+            return
         duration = self._move_duration_seconds()
         self._calibration_pending = {
             "start": start,
@@ -252,6 +287,14 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
         if abs(polled - cal["target"]) <= 2:
             observed = now - cal["t_start"]
             self._calibration_pending = None
+            if observed < MIN_CALIBRATED_DURATION_S:
+                _LOGGER.debug(
+                    "Calibration sample for %s discarded: %.2fs is too short "
+                    "to be a real traversal",
+                    self._device_id,
+                    observed,
+                )
+                return
             self._persist_calibration(observed)
 
     def _persist_calibration(self, duration: float) -> None:
@@ -281,7 +324,9 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
                 if self._optimistic_position is not None
                 else polled
             )
-            if abs(polled - estimated) > _RECONCILE_DRIFT:
+            if abs(polled - estimated) > _RECONCILE_DRIFT and not (
+                self._still_at_origin(polled)
+            ):
                 _LOGGER.debug(
                     "Cover %s interpolation drift %d -> %d, snapping",
                     self._device_id,
@@ -298,6 +343,24 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
             self._clear_optimistic_state()
 
         super()._handle_coordinator_update()
+
+    def _still_at_origin(self, polled: int) -> bool:
+        """True if a poll shows the door still at the start of the current move.
+
+        Right after a command the first poll usually lands before the
+        door has started (or before the cloud has heard it has), so it
+        reports the old position. Snapping to that made the card flip
+        open -> closed -> open within seconds (issue #4). Tolerated for
+        one move duration; after that a door still at its start really
+        didn't move, and the snap happens. When the animation finishes
+        on its own, the next poll settles the truth either way.
+        """
+        if self._move_origin is None:
+            return False
+        origin, started_at = self._move_origin
+        if abs(polled - origin) > 2:
+            return False
+        return self.hass.loop.time() - started_at < self._move_duration_seconds()
 
     async def async_open_cover(self, **kwargs) -> None:
         await self.async_set_cover_position(position=100)
@@ -370,6 +433,7 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
             raise
 
         duration = self._move_duration_seconds()
+        self._move_origin = (start, self.hass.loop.time())
         self._move_task = self.hass.async_create_task(
             self._animate_to(start, pos, duration)
         )

@@ -270,7 +270,49 @@ class SmartSlydrApiClient:
         _raise_if_upstream_error("SET_COMMAND", data)
         if not isinstance(data, dict):
             return []
-        return data.get("response", [])
+        response = data.get("response", [])
+        _raise_if_command_rejected(data, response)
+        return response
+
+
+def _raise_if_command_rejected(data: dict, response) -> None:
+    """Raise SmartSlydrCommandRejectedError if the cloud didn't accept a command.
+
+    /operation answers HTTP 200 even when it did not pass the command on:
+    the documented body carries a top-level ``statusCode`` and a
+    per-device ``status`` of "success". This used to be ignored, so a
+    command the cloud refused (device offline, cloud-side timeout) was
+    reported to Home Assistant as a success and the cover animated
+    toward a position the door never went to (issue #4).
+
+    Only an explicit failure raises. A body that omits ``statusCode`` or
+    a per-device ``status`` is still treated as accepted, so a backend
+    that trims the body doesn't break working installs.
+    """
+    status_code = data.get("statusCode")
+    if status_code is not None and str(status_code) != "200":
+        _LOGGER.warning("[SET_COMMAND] rejected: statusCode %s", status_code)
+        raise SmartSlydrCommandRejectedError(
+            f"SmartSlydr did not accept the command (status code {status_code})"
+        )
+    if not isinstance(response, list):
+        return
+    for item in response:
+        if not isinstance(item, dict) or "status" not in item:
+            continue
+        status = str(item.get("status")).strip()
+        if status.lower() == "success":
+            continue
+        # The status is a short cloud-side string such as "failed" or
+        # "device is offline". Truncated so an unexpected long body
+        # can't flood the log or the error shown in the UI.
+        status = status[:80]
+        _LOGGER.warning(
+            "[SET_COMMAND] rejected for %s: %s", item.get("device_id"), status
+        )
+        raise SmartSlydrCommandRejectedError(
+            f"SmartSlydr did not accept the command ({status})"
+        )
 
 
 class SmartSlydrApiError(Exception):
@@ -297,4 +339,12 @@ class SmartSlydrRateLimitError(SmartSlydrApiError):
     Subclasses SmartSlydrApiError so existing ``except
     SmartSlydrApiError`` handlers keep working; handlers that want the
     rate-limit-specific message catch this first.
+    """
+
+
+class SmartSlydrCommandRejectedError(SmartSlydrApiError):
+    """Raised when /operation answers 200 but reports the command failed.
+
+    The cloud acknowledged the HTTP request but says it did not deliver
+    the command to the door, so the caller must not treat it as sent.
     """
