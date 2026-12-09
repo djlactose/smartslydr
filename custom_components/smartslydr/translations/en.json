@@ -97,6 +97,10 @@
                     }
                 }
             }
+        },
+        "polling_disabled": {
+            "title": "Polling is turned off for {title}",
+            "description": "Home Assistant's **Enable polling for changes** system option is off for the {title} Lychee Things entry, so the integration never checks the SmartSlydr cloud on a schedule. Door state only updates after a command from Home Assistant or a reload; a door opened or closed by its remote, PetPass, OneButton or the LycheeThings app keeps showing its old state.\n\nTo fix it, open **Settings → Devices & services → Lychee Things**, open the entry's menu (⋮), choose **System options** and turn **Enable polling for changes** back on. The scan interval under **Configure** only applies while polling is on. If you turned polling off on purpose, you can ignore this notice."
         }
     },
     "services": {

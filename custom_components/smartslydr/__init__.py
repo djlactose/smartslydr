@@ -51,6 +51,9 @@ _LOGGER = logging.getLogger(__name__)
 ISSUE_UPSTREAM_UNEXPECTED = "upstream_unexpected_response"
 ISSUE_UPSTREAM_UNAVAILABLE = "upstream_unavailable"
 ISSUE_RATE_LIMITED = "rate_limited"
+# Per-entry (the issue id carries the entry id): raised while HA's
+# "Enable polling for changes" system option is off for the entry.
+ISSUE_POLLING_DISABLED = "polling_disabled"
 
 # Cleared by any successful /devices poll. ISSUE_RATE_LIMITED is
 # deliberately NOT in here: /devices and /operation/get are throttled
@@ -555,6 +558,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
+    _async_check_polling_disabled(hass, entry)
+
     # Reload when the user saves the options form so changes to
     # base_url, scan_interval, etc. take effect immediately. async_on_unload
     # ensures the listener is removed during reload so we don't accumulate
@@ -564,6 +569,44 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     _async_register_services(hass)
 
     return True
+
+
+@callback
+def _async_check_polling_disabled(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Warn when HA's "Enable polling for changes" is off for this entry.
+
+    With that system option off, DataUpdateCoordinator never schedules a
+    poll, so the door's state only changes when a command (or a reload,
+    or homeassistant.update_entity) happens to trigger a refresh. A door
+    opened or closed any other way - its remote, PetPass, OneButton, the
+    LycheeThings app - then shows the wrong state indefinitely. That is
+    what produced the 10-15 minute "stuck" readings in issue #4, where
+    the reporter believed the scan interval was still in effect.
+
+    HA reloads the entry when the option changes, so this runs again
+    and clears the card once polling is back on.
+    """
+    issue_id = f"{ISSUE_POLLING_DISABLED}_{entry.entry_id}"
+    if not entry.pref_disable_polling:
+        ir.async_delete_issue(hass, DOMAIN, issue_id)
+        return
+    _LOGGER.warning(
+        "Polling is turned off for the SmartSlydr entry '%s' (System options "
+        "> Enable polling for changes), so door state only updates after a "
+        "command or a reload. A door moved by its remote, PetPass, OneButton "
+        "or the LycheeThings app will keep showing its old state",
+        entry.title,
+    )
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        issue_id,
+        is_fixable=False,
+        is_persistent=False,
+        severity=ir.IssueSeverity.WARNING,
+        translation_key=ISSUE_POLLING_DISABLED,
+        translation_placeholders={"title": entry.title},
+    )
 
 
 def _reload_snapshot(entry: ConfigEntry) -> tuple:

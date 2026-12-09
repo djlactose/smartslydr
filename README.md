@@ -37,6 +37,9 @@ internally the domain is `smartslydr`.
   only for devices whose `/devices` entry doesn't carry their on/off flags,
   and, for the 30 seconds after a command, for the door's live position,
   which is preferred over the cloud's stored copy in `/devices`).
+- If Home Assistant's **Enable polling for changes** system option is off for
+  the entry, nothing polls on a schedule and the door's state only updates
+  after a command; a repair notice says so.
 - A command the cloud answers with anything other than `"status": "success"`
   is reported as a failed service call instead of a silent success.
 - Authentication, token refresh (with safety margin), and re-auth on refresh

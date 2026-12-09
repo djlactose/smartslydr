@@ -159,12 +159,15 @@ class _Backend:
 
 
 @asynccontextmanager
-async def _setup(hass, backend: _Backend, set_command=None, options=None):
+async def _setup(
+    hass, backend: _Backend, set_command=None, options=None, pref_disable_polling=False
+):
     entry = MockConfigEntry(
         domain=DOMAIN,
         unique_id="issue4@example.com",
         data={CONF_USERNAME: "issue4@example.com", CONF_PASSWORD: "pw"},
         options=options or {},
+        pref_disable_polling=pref_disable_polling,
         version=2,
     )
     entry.add_to_hass(hass)
@@ -401,3 +404,31 @@ async def test_live_position_expires(hass) -> None:
         await hass.async_block_till_done()
         assert "dev1" not in coordinator.data.live_positions
         assert hass.states.get(_entity_id(hass)).attributes["current_position"] == 0
+
+
+@pytest.mark.asyncio
+async def test_polling_disabled_raises_repair_issue(hass) -> None:
+    """The reporter's entry had polling off, so nothing ever polled."""
+    from homeassistant.helpers import issue_registry as ir
+
+    backend = _Backend(devices_position=0)
+    async with _setup(hass, backend, pref_disable_polling=True) as entry:
+        issue = ir.async_get(hass).async_get_issue(
+            DOMAIN, f"polling_disabled_{entry.entry_id}"
+        )
+        assert issue is not None
+        assert issue.translation_key == "polling_disabled"
+
+
+@pytest.mark.asyncio
+async def test_polling_enabled_has_no_repair_issue(hass) -> None:
+    from homeassistant.helpers import issue_registry as ir
+
+    backend = _Backend(devices_position=0)
+    async with _setup(hass, backend) as entry:
+        assert (
+            ir.async_get(hass).async_get_issue(
+                DOMAIN, f"polling_disabled_{entry.entry_id}"
+            )
+            is None
+        )

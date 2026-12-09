@@ -47,6 +47,7 @@ async def async_get_config_entry_diagnostics(
         "entry": {
             "title": entry.title,
             "version": entry.version,
+            "pref_disable_polling": entry.pref_disable_polling,
             "options": async_redact_data(dict(entry.options), TO_REDACT),
             "data": async_redact_data(dict(entry.data), TO_REDACT),
         },
