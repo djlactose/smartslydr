@@ -432,3 +432,126 @@ async def test_polling_enabled_has_no_repair_issue(hass) -> None:
             )
             is None
         )
+
+
+# ---------------------------------------------------------------------
+# Cloud accepts the command but the door never moves (Dec 2026 report)
+# ---------------------------------------------------------------------
+
+
+def _command_issue(hass: HomeAssistant, entry):
+    from homeassistant.helpers import issue_registry as ir
+
+    return ir.async_get(hass).async_get_issue(
+        DOMAIN, f"command_not_executed_{entry.entry_id}_dev1"
+    )
+
+
+@pytest.mark.asyncio
+async def test_command_schedules_movement_check_and_stop_cancels_it(hass) -> None:
+    backend = _Backend(devices_position=0)
+    async with _setup(hass, backend):
+        entity = _entity(hass)
+        await hass.services.async_call(
+            "cover",
+            "set_cover_position",
+            {"entity_id": _entity_id(hass), "position": 25},
+            blocking=True,
+        )
+        assert entity._command_check_cancel is not None
+        await hass.services.async_call(
+            "cover", "stop_cover", {"entity_id": _entity_id(hass)}, blocking=True
+        )
+        assert entity._command_check_cancel is None
+
+
+@pytest.mark.asyncio
+async def test_tiny_move_is_not_checked(hass) -> None:
+    backend = _Backend(devices_position=50)
+    async with _setup(hass, backend):
+        entity = _entity(hass)
+        entity._schedule_command_check(50, 51)
+        assert entity._command_check_cancel is None
+
+
+@pytest.mark.asyncio
+async def test_door_that_never_moves_warns_then_raises_repair(hass, caplog) -> None:
+    """Every command got "success", the live position stayed at 0."""
+    backend = _Backend(devices_position=0)
+    backend.live_position = 0
+    async with _setup(hass, backend) as entry:
+        entity = _entity(hass)
+        entity._optimistic_position = 25
+
+        await entity._async_check_command_executed(0, 25, 45)
+        await hass.async_block_till_done()
+        assert entity._command_misses == 1
+        assert "has not moved" in caplog.text
+        assert _command_issue(hass, entry) is None
+        # The card shows where the door really is.
+        assert hass.states.get(_entity_id(hass)).attributes["current_position"] == 0
+
+        await entity._async_check_command_executed(0, 100, 45)
+        await hass.async_block_till_done()
+        issue = _command_issue(hass, entry)
+        assert issue is not None
+        assert issue.translation_key == "command_not_executed"
+        assert issue.translation_placeholders["door"] == "Patio Door"
+        assert not issue.is_fixable
+
+        # A later command that moves the door clears the card.
+        backend.live_position = 25
+        await entity._async_check_command_executed(0, 25, 45)
+        await hass.async_block_till_done()
+        assert entity._command_misses == 0
+        assert _command_issue(hass, entry) is None
+
+
+@pytest.mark.asyncio
+async def test_failed_or_empty_check_concludes_nothing(hass) -> None:
+    backend = _Backend(devices_position=0)
+    async with _setup(hass, backend) as entry:
+        entity = _entity(hass)
+        # No position in the answer.
+        await entity._async_check_command_executed(0, 25, 45)
+        assert entity._command_misses == 0
+        # The read itself fails.
+        from custom_components.smartslydr.api_client import SmartSlydrApiError
+
+        backend.get_status.side_effect = SmartSlydrApiError("Sandbox.Timedout")
+        await entity._async_check_command_executed(0, 25, 45)
+        assert entity._command_misses == 0
+        assert _command_issue(hass, entry) is None
+
+
+@pytest.mark.asyncio
+async def test_unload_removes_command_repair(hass) -> None:
+    backend = _Backend(devices_position=0)
+    backend.live_position = 0
+    async with _setup(hass, backend) as entry:
+        entity = _entity(hass)
+        await entity._async_check_command_executed(0, 25, 45)
+        await entity._async_check_command_executed(0, 25, 45)
+        assert _command_issue(hass, entry) is not None
+    assert _command_issue(hass, entry) is None
+
+
+@pytest.mark.asyncio
+async def test_movement_check_runs_on_its_timer(hass) -> None:
+    from homeassistant.util import dt as dt_util
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    backend = _Backend(devices_position=0)
+    backend.live_position = 0
+    async with _setup(hass, backend):
+        entity = _entity(hass)
+        await hass.services.async_call(
+            "cover",
+            "set_cover_position",
+            {"entity_id": _entity_id(hass), "position": 25},
+            blocking=True,
+        )
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=120))
+        await hass.async_block_till_done()
+        assert entity._command_check_cancel is None
+        assert entity._command_misses == 1

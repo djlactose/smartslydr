@@ -45,6 +45,7 @@ from .helpers import (
     SmartSlydrCoordinatorData,
     coerce_flag_bool,
     coerce_position,
+    delete_command_issues,
     iter_devices_in_rooms,
 )
 
@@ -114,6 +115,7 @@ _ENTRY_ISSUES = (*_TRANSIENT_ISSUES, ISSUE_RATE_LIMITED, ISSUE_POLLING_DISABLED)
 def _delete_entry_issues(hass: HomeAssistant, entry: ConfigEntry) -> None:
     for key in _ENTRY_ISSUES:
         ir.async_delete_issue(hass, DOMAIN, _issue_id(key, entry))
+    delete_command_issues(hass, entry.entry_id)
 
 
 def _delete_legacy_issues(hass: HomeAssistant) -> None:

@@ -101,6 +101,10 @@
         "polling_disabled": {
             "title": "Polling is turned off for {title}",
             "description": "Home Assistant's **Enable polling for changes** system option is off for the {title} Lychee Things entry, so the integration never checks the SmartSlydr cloud on a schedule. Door state only updates after a command from Home Assistant or a reload; a door opened or closed by its remote, PetPass, OneButton or the LycheeThings app keeps showing its old state.\n\nTo fix it, open **Settings → Devices & services → Lychee Things**, open the entry's menu (⋮), choose **System options** and turn **Enable polling for changes** back on. The scan interval under **Configure** only applies while polling is on. If you turned polling off on purpose, you can ignore this notice."
+        },
+        "command_not_executed": {
+            "title": "{door} is not responding to Home Assistant commands",
+            "description": "The SmartSlydr cloud accepted the last open, close or position commands for **{door}** (in the {title} Lychee Things entry) and answered \"success\", but the door never moved: its position afterwards was the same as before.\n\nThis usually means the problem is between the SmartSlydr cloud and the door, not in Home Assistant. Check that the door still moves from the LycheeThings app and that it shows as online. If the app works but Home Assistant commands still don't move the door, contact SmartSlydr support and tell them that API commands return success without moving the door.\n\nThis notice clears by itself the next time a command from Home Assistant moves the door. The details of each missed command are in the Home Assistant log."
         }
     },
     "services": {

@@ -7,9 +7,31 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
-from homeassistant.core import callback
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import issue_registry as ir
 
 from .api_client import SmartSlydrRateLimitError
+from .const import DOMAIN
+
+# Repair issue raised by a cover when the cloud accepted its commands but
+# the door never moved (issue #4). One card per door, so the id carries
+# both the entry and the device.
+ISSUE_COMMAND_NOT_EXECUTED = "command_not_executed"
+
+
+def command_issue_id(entry_id: str, device_id: str) -> str:
+    """Repair issue id for a door whose commands are not being carried out."""
+    return f"{ISSUE_COMMAND_NOT_EXECUTED}_{entry_id}_{device_id}"
+
+
+@callback
+def delete_command_issues(hass: HomeAssistant, entry_id: str) -> None:
+    """Drop every door's command-not-executed card for one config entry."""
+    prefix = f"{ISSUE_COMMAND_NOT_EXECUTED}_{entry_id}_"
+    registry = ir.async_get(hass)
+    for domain, issue_id in list(registry.issues):
+        if domain == DOMAIN and issue_id.startswith(prefix):
+            ir.async_delete_issue(hass, DOMAIN, issue_id)
 
 
 @dataclass(frozen=True)
