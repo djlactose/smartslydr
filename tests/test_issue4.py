@@ -435,7 +435,9 @@ async def test_polling_enabled_has_no_repair_issue(hass) -> None:
 
 
 # ---------------------------------------------------------------------
-# Cloud accepts the command but the door never moves (Dec 2026 report)
+# Cloud accepts the command but the door never moves (Dec 2026 report).
+# LycheeThings' advice: confirm each command with a status read ~10 s
+# later, retry once the door has stopped, and space commands >= 10 s.
 # ---------------------------------------------------------------------
 
 
@@ -447,22 +449,68 @@ def _command_issue(hass: HomeAssistant, entry):
     )
 
 
+@pytest.fixture
+def fast_checks(monkeypatch):
+    """Run the status checks and command spacing without real waits."""
+    monkeypatch.setattr(
+        "custom_components.smartslydr.cover.COMMAND_VERIFY_DELAY_S", 0
+    )
+    monkeypatch.setattr("custom_components.smartslydr.cover.COMMAND_SPACING_S", 0)
+
+
+def _sent_values(set_command: AsyncMock) -> list[int]:
+    return [
+        call.args[0][0]["commands"][0]["value"] for call in set_command.await_args_list
+    ]
+
+
+def _door(backend: _Backend, moves_on: set[int] | None = None) -> AsyncMock:
+    """A set_command whose Nth send (1-based) in `moves_on` moves the door.
+
+    With `moves_on` None every send moves it; an empty set means the
+    cloud answers success but the door never moves.
+    """
+    sends = {"n": 0}
+
+    async def _send(setcommands):
+        sends["n"] += 1
+        value = setcommands[0]["commands"][0]["value"]
+        if moves_on is None or sends["n"] in moves_on:
+            if value != 200:
+                backend.live_position = value
+        return []
+
+    return AsyncMock(side_effect=_send)
+
+
+async def _set_position(hass: HomeAssistant, position: int) -> None:
+    await hass.services.async_call(
+        "cover",
+        "set_cover_position",
+        {"entity_id": _entity_id(hass), "position": position},
+        blocking=True,
+    )
+
+
+async def _finish_check(entity) -> None:
+    task = entity._verify_task
+    if task is not None:
+        await task
+
+
 @pytest.mark.asyncio
-async def test_command_schedules_movement_check_and_stop_cancels_it(hass) -> None:
+async def test_command_starts_check_and_stop_cancels_it(hass) -> None:
     backend = _Backend(devices_position=0)
     async with _setup(hass, backend):
         entity = _entity(hass)
-        await hass.services.async_call(
-            "cover",
-            "set_cover_position",
-            {"entity_id": _entity_id(hass), "position": 25},
-            blocking=True,
-        )
-        assert entity._command_check_cancel is not None
+        await _set_position(hass, 25)
+        assert entity._verify_task is not None
+        assert not entity._door_idle.is_set()
         await hass.services.async_call(
             "cover", "stop_cover", {"entity_id": _entity_id(hass)}, blocking=True
         )
-        assert entity._command_check_cancel is None
+        assert entity._verify_task is None
+        assert entity._door_idle.is_set()
 
 
 @pytest.mark.asyncio
@@ -470,29 +518,73 @@ async def test_tiny_move_is_not_checked(hass) -> None:
     backend = _Backend(devices_position=50)
     async with _setup(hass, backend):
         entity = _entity(hass)
-        entity._schedule_command_check(50, 51)
-        assert entity._command_check_cancel is None
+        entity._start_verify(1, 50, 51)
+        assert entity._verify_task is None
 
 
 @pytest.mark.asyncio
-async def test_door_that_never_moves_warns_then_raises_repair(hass, caplog) -> None:
+async def test_door_that_moves_is_not_retried(hass, fast_checks) -> None:
+    backend = _Backend(devices_position=0)
+    backend.live_position = 0
+    set_command = _door(backend)
+    async with _setup(hass, backend, set_command) as entry:
+        entity = _entity(hass)
+        await _set_position(hass, 25)
+        await _finish_check(entity)
+        assert _sent_values(set_command) == [25]
+        assert entity._command_misses == 0
+        assert entity._door_idle.is_set()
+        assert _command_issue(hass, entry) is None
+        # The card follows the status read, not /devices (still 0).
+        state = hass.states.get(_entity_id(hass))
+        assert state.attributes["current_position"] == 25
+
+
+@pytest.mark.asyncio
+async def test_lost_command_is_retried_until_the_door_moves(
+    hass, fast_checks, caplog
+) -> None:
+    backend = _Backend(devices_position=0)
+    backend.live_position = 0
+    set_command = _door(backend, moves_on={2})
+    async with _setup(hass, backend, set_command) as entry:
+        entity = _entity(hass)
+        await _set_position(hass, 25)
+        await _finish_check(entity)
+        # The retry targets 25 again, which differs from where the door
+        # is (0), so the door doesn't ignore it.
+        assert _sent_values(set_command) == [25, 25]
+        assert "retry 1 of 2" in caplog.text
+        assert entity._command_misses == 0
+        assert _command_issue(hass, entry) is None
+        state = hass.states.get(_entity_id(hass))
+        assert state.attributes["current_position"] == 25
+
+
+@pytest.mark.asyncio
+async def test_door_that_never_moves_retries_warns_then_raises_repair(
+    hass, fast_checks, caplog
+) -> None:
     """Every command got "success", the live position stayed at 0."""
     backend = _Backend(devices_position=0)
     backend.live_position = 0
-    async with _setup(hass, backend) as entry:
+    set_command = _door(backend, moves_on=set())
+    async with _setup(hass, backend, set_command) as entry:
         entity = _entity(hass)
-        entity._optimistic_position = 25
-
-        await entity._async_check_command_executed(0, 25, 45)
-        await hass.async_block_till_done()
+        await _set_position(hass, 25)
+        await _finish_check(entity)
+        # The first send plus two retries, then it gives up.
+        assert _sent_values(set_command) == [25, 25, 25]
         assert entity._command_misses == 1
         assert "has not moved" in caplog.text
         assert _command_issue(hass, entry) is None
         # The card shows where the door really is.
-        assert hass.states.get(_entity_id(hass)).attributes["current_position"] == 0
+        state = hass.states.get(_entity_id(hass))
+        assert state.attributes["current_position"] == 0
+        assert state.state == "closed"
 
-        await entity._async_check_command_executed(0, 100, 45)
-        await hass.async_block_till_done()
+        await _set_position(hass, 100)
+        await _finish_check(entity)
         issue = _command_issue(hass, entry)
         assert issue is not None
         assert issue.translation_key == "command_not_executed"
@@ -500,58 +592,118 @@ async def test_door_that_never_moves_warns_then_raises_repair(hass, caplog) -> N
         assert not issue.is_fixable
 
         # A later command that moves the door clears the card.
-        backend.live_position = 25
-        await entity._async_check_command_executed(0, 25, 45)
-        await hass.async_block_till_done()
+        set_command.side_effect = _door(backend).side_effect
+        await _set_position(hass, 50)
+        await _finish_check(entity)
         assert entity._command_misses == 0
         assert _command_issue(hass, entry) is None
 
 
 @pytest.mark.asyncio
-async def test_failed_or_empty_check_concludes_nothing(hass) -> None:
+async def test_failed_or_empty_read_concludes_nothing(hass, fast_checks) -> None:
+    from custom_components.smartslydr.api_client import SmartSlydrApiError
+
     backend = _Backend(devices_position=0)
-    async with _setup(hass, backend) as entry:
+    set_command = _door(backend, moves_on=set())
+    async with _setup(hass, backend, set_command) as entry:
         entity = _entity(hass)
-        # No position in the answer.
-        await entity._async_check_command_executed(0, 25, 45)
+        # No position in the answer: no retry, no miss.
+        await _set_position(hass, 25)
+        await _finish_check(entity)
+        assert _sent_values(set_command) == [25]
         assert entity._command_misses == 0
-        # The read itself fails.
-        from custom_components.smartslydr.api_client import SmartSlydrApiError
+        assert entity._door_idle.is_set()
 
+        # The read itself fails.
         backend.get_status.side_effect = SmartSlydrApiError("Sandbox.Timedout")
-        await entity._async_check_command_executed(0, 25, 45)
+        await _set_position(hass, 100)
+        await _finish_check(entity)
+        assert _sent_values(set_command) == [25, 100]
         assert entity._command_misses == 0
         assert _command_issue(hass, entry) is None
 
 
 @pytest.mark.asyncio
-async def test_unload_removes_command_repair(hass) -> None:
+async def test_unload_removes_command_repair(hass, fast_checks) -> None:
     backend = _Backend(devices_position=0)
     backend.live_position = 0
-    async with _setup(hass, backend) as entry:
+    set_command = _door(backend, moves_on=set())
+    async with _setup(hass, backend, set_command) as entry:
         entity = _entity(hass)
-        await entity._async_check_command_executed(0, 25, 45)
-        await entity._async_check_command_executed(0, 25, 45)
+        await _set_position(hass, 25)
+        await _finish_check(entity)
+        await _set_position(hass, 100)
+        await _finish_check(entity)
         assert _command_issue(hass, entry) is not None
     assert _command_issue(hass, entry) is None
 
 
 @pytest.mark.asyncio
-async def test_movement_check_runs_on_its_timer(hass) -> None:
-    from homeassistant.util import dt as dt_util
-    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+async def test_commands_are_spaced(hass, monkeypatch) -> None:
+    monkeypatch.setattr("custom_components.smartslydr.cover.COMMAND_SPACING_S", 0.3)
+    backend = _Backend(devices_position=50)
+    sent_at: list[float] = []
+
+    async def _send(_setcommands):
+        sent_at.append(hass.loop.time())
+        return []
+
+    async with _setup(hass, backend, AsyncMock(side_effect=_send)):
+        # Moves too small to be checked, so only the spacing applies.
+        await _set_position(hass, 51)
+        await _set_position(hass, 50)
+        assert len(sent_at) == 2
+        assert sent_at[1] - sent_at[0] >= 0.29
+
+
+@pytest.mark.asyncio
+async def test_next_command_waits_for_the_door_to_stop(hass, monkeypatch) -> None:
+    monkeypatch.setattr("custom_components.smartslydr.cover.COMMAND_SPACING_S", 0)
+    monkeypatch.setattr(
+        "custom_components.smartslydr.cover.COMMAND_VERIFY_DELAY_S", 0.2
+    )
+    backend = _Backend(devices_position=0)
+    backend.live_position = 0
+    events: list[str] = []
+    door = _door(backend)
+
+    async def _send(setcommands):
+        events.append(f"send {setcommands[0]['commands'][0]['value']}")
+        return await door(setcommands)
+
+    status = backend.get_status.side_effect
+
+    async def _status(commands):
+        events.append("status")
+        return await status(commands)
+
+    backend.get_status.side_effect = _status
+    async with _setup(hass, backend, AsyncMock(side_effect=_send)):
+        entity = _entity(hass)
+        await _set_position(hass, 100)
+        # Sent while the door is (believed) moving: it has to wait.
+        await _set_position(hass, 0)
+        first_status = events.index("status")
+        assert events.index("send 0") > first_status
+        await _finish_check(entity)
+
+
+@pytest.mark.asyncio
+async def test_newer_command_replaces_one_waiting_its_turn(hass, monkeypatch) -> None:
+    monkeypatch.setattr("custom_components.smartslydr.cover.COMMAND_SPACING_S", 0)
+    monkeypatch.setattr(
+        "custom_components.smartslydr.cover.COMMAND_VERIFY_DELAY_S", 0.2
+    )
+    import asyncio
 
     backend = _Backend(devices_position=0)
     backend.live_position = 0
-    async with _setup(hass, backend):
+    set_command = _door(backend)
+    async with _setup(hass, backend, set_command):
         entity = _entity(hass)
-        await hass.services.async_call(
-            "cover",
-            "set_cover_position",
-            {"entity_id": _entity_id(hass), "position": 25},
-            blocking=True,
-        )
-        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=120))
-        await hass.async_block_till_done()
-        assert entity._command_check_cancel is None
-        assert entity._command_misses == 1
+        await _set_position(hass, 100)
+        # A bridge fanning one action out into several commands while
+        # the door moves: only the last one goes out.
+        await asyncio.gather(_set_position(hass, 0), _set_position(hass, 50))
+        assert _sent_values(set_command) == [100, 50]
+        await _finish_check(entity)

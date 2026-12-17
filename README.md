@@ -42,6 +42,15 @@ internally the domain is `smartslydr`.
   after a command; a repair notice says so.
 - A command the cloud answers with anything other than `"status": "success"`
   is reported as a failed service call instead of a silent success.
+- Every open, close or position command is confirmed, following
+  LycheeThings' guidance: the cloud's `"success"` only means it accepted the
+  command, not that the door moved. About 10 seconds after each command the
+  integration reads the door's live position. If the door hasn't moved, it
+  sends the command again (up to two retries, each checked the same way); if
+  it still hasn't moved, it logs a warning, and two such commands in a row
+  raise a repair notice. Commands to one door are spaced at least 10 seconds
+  apart and wait until the door has stopped; when several arrive while it is
+  waiting, only the newest is sent. A stop is always sent at once.
 - Authentication, token refresh (with safety margin), and re-auth on refresh
   failure are handled automatically.
 
