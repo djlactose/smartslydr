@@ -18,19 +18,31 @@ from .const import DOMAIN
 # both the entry and the device.
 ISSUE_COMMAND_NOT_EXECUTED = "command_not_executed"
 
+# Repair issue raised by a cover when the cloud's reported position looks
+# stuck, so commands matching it are ignored (issue #4). Also per door.
+ISSUE_POSITION_STUCK = "position_stuck"
+
 
 def command_issue_id(entry_id: str, device_id: str) -> str:
     """Repair issue id for a door whose commands are not being carried out."""
     return f"{ISSUE_COMMAND_NOT_EXECUTED}_{entry_id}_{device_id}"
 
 
+def stuck_issue_id(entry_id: str, device_id: str) -> str:
+    """Repair issue id for a door whose reported position looks stuck."""
+    return f"{ISSUE_POSITION_STUCK}_{entry_id}_{device_id}"
+
+
 @callback
 def delete_command_issues(hass: HomeAssistant, entry_id: str) -> None:
-    """Drop every door's command-not-executed card for one config entry."""
-    prefix = f"{ISSUE_COMMAND_NOT_EXECUTED}_{entry_id}_"
+    """Drop every door's command and stuck-position cards for one entry."""
+    prefixes = (
+        f"{ISSUE_COMMAND_NOT_EXECUTED}_{entry_id}_",
+        f"{ISSUE_POSITION_STUCK}_{entry_id}_",
+    )
     registry = ir.async_get(hass)
     for domain, issue_id in list(registry.issues):
-        if domain == DOMAIN and issue_id.startswith(prefix):
+        if domain == DOMAIN and issue_id.startswith(prefixes):
             ir.async_delete_issue(hass, DOMAIN, issue_id)
 
 

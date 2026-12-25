@@ -23,12 +23,14 @@ from .const import (
 )
 from .helpers import (
     ISSUE_COMMAND_NOT_EXECUTED,
+    ISSUE_POSITION_STUCK,
     async_setup_discovery,
     command_issue_id,
     coerce_position,
     command_error_message,
     device_is_offline,
     iter_devices,
+    stuck_issue_id,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -92,6 +94,15 @@ COMMAND_MOVED_TOLERANCE = 2
 # lost command can be a Wi-Fi blip, two in a row is a pattern the user
 # should see without opening the log.
 COMMAND_MISS_THRESHOLD = 2
+# The cloud ignores a command that matches the position it has on record,
+# even when that record is wrong. In issue #4 a door stood open while the
+# cloud kept reporting 0: opens worked, every close was dropped, and all of
+# them answered "success". Such a close can't be told from a close sent to
+# a door that really is closed, so it is only checked when an earlier
+# command to another position never changed the reported one. That earlier
+# command must be at least this old when the check concludes, so a cloud
+# that is merely slow to report a move isn't called stuck.
+POSITION_STUCK_MIN_AGE_S = 30.0
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -170,6 +181,13 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
         # Commands in a row the cloud accepted without the door moving,
         # even after retries.
         self._command_misses = 0
+        # (reported position, loop time) of the last command sent to a
+        # different position than the cloud reported, kept until the
+        # reported position changes. See POSITION_STUCK_MIN_AGE_S.
+        self._unreported_move: tuple[int, float] | None = None
+        self._stuck_task: asyncio.Task | None = None
+        # The position the stuck-position card was raised for, if it is up.
+        self._stuck_position: int | None = None
 
         # Suffix the unique_id so it doesn't collide with the device-
         # registry identifier and leaves room for future per-device
@@ -427,6 +445,8 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
         self._check_calibration()
 
         polled = self._polled_position()
+        if polled is not None:
+            self._note_reported_position(polled)
 
         if self._move_task and not self._move_task.done():
             # Animation is running. Reconcile if it has drifted from
@@ -494,6 +514,7 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
         self._command_seq += 1
         self._cancel_move_task()
         self._cancel_verify()
+        self._drop_interrupted_move()
         self._calibration_pending = None
         self._attr_is_opening = False
         self._attr_is_closing = False
@@ -567,6 +588,8 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
         # Track calibration if this is a full-range move.
         self._start_calibration_if_full_traversal(start, pos)
 
+        reported = self._polled_position()
+
         try:
             await self._send_position(pos)
         except HomeAssistantError:
@@ -582,6 +605,9 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
             self._clear_optimistic_state()
             self.async_write_ha_state()
             raise
+
+        if reported is not None and abs(pos - reported) > COMMAND_MOVED_TOLERANCE:
+            self._unreported_move = (reported, self.hass.loop.time())
 
         self._start_animation(start, pos)
         self._start_verify(seq, start, pos)
@@ -681,6 +707,9 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
         if self._verify_task is not None and not self._verify_task.done():
             self._verify_task.cancel()
         self._verify_task = None
+        if self._stuck_task is not None and not self._stuck_task.done():
+            self._stuck_task.cancel()
+        self._stuck_task = None
         self._door_idle.set()
 
     def _start_verify(self, seq: int, start: int, target: int) -> None:
@@ -688,6 +717,8 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
         if abs(target - start) <= COMMAND_MOVED_TOLERANCE:
             # Too small a move to tell from rounding, so it isn't
             # checked. The spacing rule still holds for the next one.
+            # The reported position itself may be wrong, though.
+            self._start_stuck_check(target)
             return
         self._door_idle.clear()
         self._verify_task = self.hass.async_create_background_task(
@@ -734,6 +765,7 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
         /devices reports something newer, exactly like a reading taken
         by a fast poll.
         """
+        self._note_reported_position(position)
         live = getattr(self.coordinator.data, "live_positions", None)
         if live is None:
             return
@@ -895,6 +927,113 @@ class SmartSlydrCover(CoordinatorEntity, CoverEntity):
                     "title": entry.title,
                 },
             )
+
+    # -----------------------------------------------------------------
+    # Stuck reported position (issue #4). See POSITION_STUCK_MIN_AGE_S.
+    # -----------------------------------------------------------------
+
+    def _drop_interrupted_move(self) -> None:
+        """Forget a move that a stop may have cut short.
+
+        A door stopped right after it started can rightly still report
+        its old position, so that move is no sign of a stuck one.
+        """
+        if (
+            self._unreported_move is not None
+            and self.hass.loop.time() - self._unreported_move[1]
+            < self._move_duration_seconds()
+        ):
+            self._unreported_move = None
+
+    def _start_stuck_check(self, target: int) -> None:
+        """Check a command to where the cloud says the door already is.
+
+        Only when an earlier command to another position never changed the
+        reported one; otherwise the door is most likely just there.
+        """
+        if self._unreported_move is None:
+            return
+        reported, moved_at = self._unreported_move
+        if abs(target - reported) > COMMAND_MOVED_TOLERANCE:
+            return
+        self._stuck_task = self.hass.async_create_background_task(
+            self._async_check_stuck(target, reported, moved_at),
+            f"smartslydr stuck check {self._device_id}",
+        )
+
+    async def _async_check_stuck(
+        self, target: int, reported: int, moved_at: float
+    ) -> None:
+        """Warn if the cloud still reports the position it had all along.
+
+        A read that fails or has no position concludes nothing. A newer
+        command or a stop cancels the check.
+        """
+        age = self.hass.loop.time() - moved_at
+        await asyncio.sleep(
+            max(COMMAND_VERIFY_DELAY_S, POSITION_STUCK_MIN_AGE_S - age)
+        )
+        position = await self._read_live_position()
+        if position is None:
+            return
+        self._record_live_position(position)
+        self._show_real_position()
+        # Recording clears _unreported_move when the position has changed,
+        # and a poll may have done so while this was waiting.
+        if self._unreported_move is not None:
+            self._note_position_stuck(target, reported)
+
+    def _note_position_stuck(self, target: int, reported: int) -> None:
+        if self._stuck_position is not None:
+            return  # the card is already up
+        self._stuck_position = reported
+        _LOGGER.warning(
+            "The reported position of %s (%s) looks stuck at %d%%: it did not "
+            "change after an earlier command to another position. The "
+            "SmartSlydr cloud ignores a command that matches the position it "
+            "reports, so the command to %d%% may not have moved the door. "
+            "Unplug the SmartSlydr power adapter for 10 seconds and plug it "
+            "back in",
+            self._device_name,
+            self._device_id,
+            reported,
+            target,
+        )
+        entry = self.coordinator.config_entry
+        if entry is not None:
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                stuck_issue_id(entry.entry_id, self._device_id),
+                is_fixable=False,
+                is_persistent=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key=ISSUE_POSITION_STUCK,
+                translation_placeholders={
+                    "door": self._device_name,
+                    "title": entry.title,
+                    "position": str(reported),
+                },
+            )
+
+    def _note_reported_position(self, position: int) -> None:
+        """Clear the stuck-position state once the cloud reports a change."""
+        if (
+            self._unreported_move is not None
+            and abs(position - self._unreported_move[0]) > COMMAND_MOVED_TOLERANCE
+        ):
+            self._unreported_move = None
+        if (
+            self._stuck_position is not None
+            and abs(position - self._stuck_position) > COMMAND_MOVED_TOLERANCE
+        ):
+            self._stuck_position = None
+            _LOGGER.info("%s reports a new position again", self._device_name)
+            entry = self.coordinator.config_entry
+            if entry is not None:
+                ir.async_delete_issue(
+                    self.hass, DOMAIN, stuck_issue_id(entry.entry_id, self._device_id)
+                )
 
     async def _send_command(self, commands: list[dict]) -> None:
         """Send a set_command for this device, surfacing failures to HA.

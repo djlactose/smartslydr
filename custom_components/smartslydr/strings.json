@@ -105,6 +105,10 @@
         "command_not_executed": {
             "title": "{door} is not responding to Home Assistant commands",
             "description": "The SmartSlydr cloud accepted the last open, close or position commands for **{door}** (in the {title} Lychee Things entry) and answered \"success\", but the door never moved: its position afterwards was the same as before.\n\nThis usually means the problem is between the SmartSlydr cloud and the door, not in Home Assistant. Check that the door still moves from the LycheeThings app and that it shows as online. If the app works but Home Assistant commands still don't move the door, contact SmartSlydr support and tell them that API commands return success without moving the door.\n\nThis notice clears by itself the next time a command from Home Assistant moves the door. The details of each missed command are in the Home Assistant log."
+        },
+        "position_stuck": {
+            "title": "The reported position of {door} looks stuck",
+            "description": "The SmartSlydr cloud still reports **{door}** (in the {title} Lychee Things entry) at {position}%, even though Home Assistant sent it to another position before and the cloud answered \"success\". The reported position looks stuck.\n\nThe cloud ignores a command that matches the position it reports. While it is stuck at {position}%, a command to {position}% may do nothing, even if the door is really somewhere else.\n\n**To fix it,** unplug the SmartSlydr power adapter for 10 seconds and plug it back in. Then move the door once and check that its position changes in Home Assistant. If the door really was at {position}% the whole time, it missed the earlier command instead, and the same step is still worth trying.\n\nThis notice clears by itself when the reported position changes."
         }
     },
     "services": {

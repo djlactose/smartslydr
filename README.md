@@ -51,6 +51,11 @@ internally the domain is `smartslydr`.
   raise a repair notice. Commands to one door are spaced at least 10 seconds
   apart and wait until the door has stopped; when several arrive while it is
   waiting, only the newest is sent. A stop is always sent at once.
+- The cloud ignores a command that matches the position it reports, even when
+  that position is wrong. If a command to another position never changed the
+  reported one, and a command to the reported position follows, a repair notice
+  says the position looks stuck and suggests a power cycle. It clears once the
+  reported position changes.
 - Authentication, token refresh (with safety margin), and re-auth on refresh
   failure are handled automatically.
 
