@@ -141,7 +141,10 @@ entities become **unavailable** instead of showing their last value. They
 are not deleted automatically; remove them from the device page if the
 change is permanent. While `/devices` reports a door's `status` as offline,
 its cover and switches are unavailable too; the Status sensor stays up so
-you can see why.
+you can see why. When the door comes back, the integration discards the
+position it had and reads it again, then polls quickly for 30 seconds (at most
+once every 5 minutes). This only re-reads what the SmartSlydr cloud has: if the
+cloud's own position is wrong, power cycling the door is what corrects it.
 
 | Entity                       | Source field    | Notes                                   |
 |------------------------------|-----------------|-----------------------------------------|

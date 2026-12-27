@@ -46,6 +46,7 @@ from .helpers import (
     coerce_flag_bool,
     coerce_position,
     delete_command_issues,
+    device_is_offline,
     iter_devices_in_rooms,
 )
 
@@ -176,6 +177,23 @@ LIVE_POSITION_COMMAND = "position"
 # /devices never changes.
 LIVE_POSITION_MAX_AGE_S = 15 * 60
 
+# Re-reading a door that comes back online (issue #4). LycheeThings traced
+# one report to a door that kept dropping off the network, which left the
+# cloud's saved position out of step with the door. When /devices shows a
+# door back after being offline or missing, the position read before the
+# drop is discarded, /operation/get is asked for a new one, and a
+# fast-poll window follows, since the door may take a few seconds to
+# report in.
+#
+# This only re-reads what the cloud has. The v0.5 API has no call that
+# makes a door report its real position; per LycheeThings only restarting
+# the door does. And it only fires if /devices says "offline", which it
+# did not for the reported door while the LycheeThings app did.
+#
+# A flapping door would otherwise keep the account in fast polling and
+# into the rate limit, so a window starts at most once per this interval.
+RECONNECT_FAST_POLL_COOLDOWN_S = 5 * 60
+
 
 class SmartSlydrCoordinator(DataUpdateCoordinator):
     """Coordinator that supports a temporary fast-poll window."""
@@ -201,6 +219,24 @@ class SmartSlydrCoordinator(DataUpdateCoordinator):
         # each poll also asks /operation/get for the live door position
         # (see LIVE_POSITION_COMMAND).
         self.fast_poll_active = False
+        # Doors last seen offline in /devices, or gone from it.
+        self.offline_devices: set[str] = set()
+        # Monotonic time before which a reconnect starts no fast polling.
+        self.next_reconnect_fast_poll = 0.0
+
+    def note_connectivity(self, devices: list[dict]) -> set[str]:
+        """Track which doors are offline; return those that just came back."""
+        present = {dev["device_id"] for dev in devices}
+        if self.data is not None:
+            self.offline_devices |= {
+                dev["device_id"]
+                for dev in iter_devices_in_rooms(self.data.rooms)
+                if dev.get("device_id") and dev["device_id"] not in present
+            }
+        offline = {dev["device_id"] for dev in devices if device_is_offline(dev)}
+        back = (self.offline_devices & present) - offline
+        self.offline_devices = (self.offline_devices - back) | offline
+        return back
 
     @callback
     def trigger_fast_poll(self) -> None:
@@ -209,6 +245,16 @@ class SmartSlydrCoordinator(DataUpdateCoordinator):
         Idempotent: a second call inside the window cancels and reschedules
         the restore (the window slides) rather than nesting timers.
         """
+        self.start_fast_poll_window()
+        self.hass.async_create_task(self.async_request_refresh())
+
+    @callback
+    def start_fast_poll_window(self) -> None:
+        """Start (or extend) the fast-poll window without polling right now.
+
+        Called on its own from inside a poll, whose end schedules the next
+        one at the new interval.
+        """
         self.update_interval = timedelta(seconds=FAST_POLL_INTERVAL_S)
         self.fast_poll_active = True
         if self._restore_handle is not None:
@@ -216,7 +262,6 @@ class SmartSlydrCoordinator(DataUpdateCoordinator):
         self._restore_handle = async_call_later(
             self.hass, FAST_POLL_DURATION_S, self._restore_default_interval
         )
-        self.hass.async_create_task(self.async_request_refresh())
 
     @callback
     def _restore_default_interval(self, _now) -> None:
@@ -428,7 +473,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         # still reports the value it reported when that reading was
         # taken - i.e. while /devices hasn't caught up with or moved
         # past it. Once /devices changes, it is newer than our reading
-        # and wins again.
+        # and wins again. A door that just came back online starts over:
+        # whatever was read before it dropped off says nothing now.
+        reconnected = coordinator.note_connectivity(devices)
+        for dev in devices:
+            if dev["device_id"] in reconnected:
+                _LOGGER.info(
+                    "%s is back online; reading its position again",
+                    dev.get("devicename", dev["device_id"]),
+                )
         prev_live = prev.live_positions if prev is not None else {}
         live_positions: dict[str, tuple[int, int | None, float]] = {}
         position_cmds: list[dict] = []
@@ -440,11 +493,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             prev_reading = prev_live.get(did)
             if (
                 prev_reading is not None
+                and did not in reconnected
                 and prev_reading[1] == devices_pos
                 and now - prev_reading[2] < LIVE_POSITION_MAX_AGE_S
             ):
                 live_positions[did] = prev_reading
-            if coordinator.fast_poll_active:
+            if coordinator.fast_poll_active or did in reconnected:
                 position_cmds.append(
                     {"device_id": did, "command": LIVE_POSITION_COMMAND}
                 )
@@ -557,6 +611,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         # presenting as a healthy integration.
         if not rate_limited:
             _clear_rate_limit()
+            if (
+                reconnected
+                and not coordinator.fast_poll_active
+                and now >= coordinator.next_reconnect_fast_poll
+            ):
+                coordinator.next_reconnect_fast_poll = (
+                    now + RECONNECT_FAST_POLL_COOLDOWN_S
+                )
+                coordinator.start_fast_poll_window()
 
         return SmartSlydrCoordinatorData(
             rooms=rooms,
