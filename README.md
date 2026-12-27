@@ -373,9 +373,16 @@ on every push and PR, plus weekly. Releases are automated by
 - Push to `main` → tag `vX.Y.Z` (using `manifest.json` version) → stable
   GitHub release.
 - Push to `develop` → tag `vX.Y.Z-beta.N` (auto-incrementing) → pre-release.
+  A push that doesn't change `custom_components/smartslydr` publishes nothing.
+
+Every release needs written notes: replace the text in
+`release-notes/beta.md` or `release-notes/stable.md` first. Without new notes
+the release stops before anything is published. See
+[`release-notes/README.md`](release-notes/README.md).
 
 To cut a stable release, bump `version` in
-`custom_components/smartslydr/manifest.json` and merge to `main`.
+`custom_components/smartslydr/manifest.json`, write
+`release-notes/stable.md` and merge to `main`.
 
 ## Support the project
 

@@ -50,18 +50,22 @@ jobs:
           if [ '${{ github.ref_name }}' = 'main' ]; then
             TAG="v${BASE}"
             PRERELEASE=false
+            PREVIOUS=
           else
             git fetch --tags --force --prune
             HIGHEST=$(git tag -l "v${BASE}-beta.*" \
               | sed -n "s|^v${BASE}-beta\\.\\([0-9][0-9]*\\)$|\\1|p" \
               | sort -n | tail -1)
             NEXT=$(( ${HIGHEST:-0} + 1 ))
+            # The last beta of this version, empty for the first one.
+            PREVIOUS=${HIGHEST:+v${BASE}-beta.${HIGHEST}}
             TAG="v${BASE}-beta.${NEXT}"
             PRERELEASE=true
           fi
           echo "Computed tag: $TAG (prerelease=$PRERELEASE)"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "previous=$PREVIOUS" >> "$GITHUB_OUTPUT"
 
       - name: Decide whether to release
         id: gate
@@ -77,9 +81,26 @@ jobs:
               echo "Beta tag ${TAG} already exists; skipping."
               echo "skip=true" >> "$GITHUB_OUTPUT"
             fi
+          elif [ "$GITHUB_EVENT_NAME" = 'push' ] \
+            && [ -n '${{ steps.version.outputs.previous }}' ] \
+            && git diff --quiet '${{ steps.version.outputs.previous }}' HEAD -- custom_components/smartslydr; then
+            # The zip only holds custom_components/smartslydr, so a new beta
+            # would be identical. Run the workflow by hand to publish anyway.
+            echo "The integration is the same as in ${{ steps.version.outputs.previous }}; nothing to release."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
+
+      # Fails, and so stops the release, when there are no new notes.
+      - name: Read release notes
+        if: steps.gate.outputs.skip != 'true'
+        run: |
+          CHANNEL=stable
+          if [ '${{ steps.version.outputs.prerelease }}' = 'true' ]; then
+            CHANNEL=beta
+          fi
+          .github/scripts/release-notes.sh "$CHANNEL" "$RUNNER_TEMP/release-notes.md"
 
       - name: Build release zip
         if: steps.gate.outputs.skip != 'true'
@@ -97,6 +118,8 @@ jobs:
           tag_name: ${{ steps.version.outputs.tag }}
           name: ${{ steps.version.outputs.tag }}
           prerelease: ${{ steps.version.outputs.prerelease }}
+          # The written notes come first, then GitHub's Full Changelog link.
+          body_path: ${{ runner.temp }}/release-notes.md
           generate_release_notes: true
           target_commitish: ${{ github.sha }}
           files: smartslydr.zip
